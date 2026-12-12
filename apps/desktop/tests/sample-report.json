@@ -43,7 +43,17 @@
       "what": "192.168.1.66 的 23 端口直接给出了命令行。",
       "risk": "同一网络中的任何人都能完全控制这台设备。",
       "fix": "在设备设置中关闭 Telnet，或更新固件。",
-      "evidence": ["23/tcp banner: <script>alert('pwn')</script>"], "target": "192.168.1.66"
+      "evidence": ["23/tcp banner: <script>alert('pwn')</script>"],
+      "guide": {
+        "title": "关闭摄像头的 telnet", "applies_to": "网络摄像头（通用）",
+        "steps": [
+          {"text": "打开摄像头的手机 App，进入设备设置。"},
+          {"text": "升级到最新固件 <img src=x onerror=alert(2)>", "note": "升级时不要断电。"},
+          {"text": "全部改完后重新体检。"}
+        ],
+        "source_note": "根据常见界面整理。", "verified": false
+      },
+      "target": "192.168.1.66"
     },
     {
       "rule_id": "DEV-NEW", "module": "discovery", "severity": "yellow", "strength": "medium",

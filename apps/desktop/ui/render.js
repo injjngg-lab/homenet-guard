@@ -136,11 +136,14 @@
     head.appendChild(el(doc, 'span', 'finding-module', MODULE_LABELS[f.module] || str(f.module)));
     card.appendChild(head);
 
+    var guide = validGuide(f.guide);
     [['发生了什么', f.what], ['有什么风险', f.risk], ['怎么修', f.fix]].forEach(function (pair) {
-      if (!str(pair[1]).trim()) return;
+      var isFix = pair[0] === '怎么修';
+      if (!str(pair[1]).trim() && !(isFix && guide)) return;
       var sec = el(doc, 'div', 'finding-sec');
       sec.appendChild(el(doc, 'h4', null, pair[0]));
-      sec.appendChild(el(doc, 'p', null, pair[1]));
+      if (str(pair[1]).trim()) sec.appendChild(el(doc, 'p', null, pair[1]));
+      if (isFix && guide) sec.appendChild(guideBlock(doc, guide));
       card.appendChild(sec);
     });
 
@@ -160,6 +163,30 @@
     }
     card.appendChild(det);
     return card;
+  }
+
+  /** 只接受结构正确、至少有一步的教程对象。 */
+  function validGuide(g) {
+    if (!g || typeof g !== 'object' || !Array.isArray(g.steps) || !g.steps.length) return null;
+    return g;
+  }
+
+  /** 可折叠的「分步教程」：summary + 编号步骤（ol/li），全部用 textContent。 */
+  function guideBlock(doc, g) {
+    var det = el(doc, 'details', 'guide');
+    det.appendChild(el(doc, 'summary', null, '分步教程' + (g.title ? '：' + str(g.title) : '')));
+    if (g.applies_to) det.appendChild(el(doc, 'p', 'guide-applies muted small', '适用：' + str(g.applies_to)));
+    var ol = el(doc, 'ol', 'guide-steps');
+    g.steps.forEach(function (st) {
+      var li = el(doc, 'li');
+      li.appendChild(el(doc, 'span', null, st && typeof st === 'object' ? st.text : st));
+      if (st && st.note) li.appendChild(el(doc, 'div', 'guide-note muted small', '注意：' + str(st.note)));
+      ol.appendChild(li);
+    });
+    det.appendChild(ol);
+    var src = (g.verified ? '' : '未经官方文档逐条核实。') + str(g.source_note);
+    if (src) det.appendChild(el(doc, 'p', 'guide-source muted small', src));
+    return det;
   }
 
   function cell(doc, tr, text, cls) {
@@ -226,6 +253,7 @@
     formatTime: formatTime,
     el: el,
     findingCard: findingCard,
+    guideBlock: guideBlock,
     deviceRow: deviceRow,
     netlogRow: netlogRow
   };

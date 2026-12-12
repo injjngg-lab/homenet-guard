@@ -1,5 +1,6 @@
 //! 体检结果的数据模型。所有检测模块都输出 `Finding`，由评分模块汇总成 `Report`。
 
+use crate::remedy::guides::Guide;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
@@ -80,6 +81,9 @@ pub struct Finding {
     pub fix: String,
     /// 技术证据：原始数据，给专业人士看。
     pub evidence: Vec<String>,
+    /// 分步修复教程（红/黄及少数可操作的灰色结论才有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<Guide>,
     /// 相关设备 IP（可选）。
     pub target: Option<IpAddr>,
 }
@@ -105,6 +109,7 @@ impl Finding {
             risk: String::new(),
             fix: String::new(),
             evidence: Vec::new(),
+            guide: None,
             target: None,
         }
     }
