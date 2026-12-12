@@ -1,0 +1,180 @@
+//! TP-Link 路由器适配器（经典 `tplogin.cn` JSON(stok) 接口）。
+//!
+//! 协议来源（公开开源实现）：tplinkrouterc6u `tplinkrouterc6u/client/xdr.py`
+//! 与 `client/r.py`（PyPI v5.45.0）。
+//!   - 登录：POST `/`，JSON `{"method":"do","login":{"password":<securityEncode(pwd)>}}`；
+//!     返回 JSON 含 `stok`（部分固件还种一个 Cookie）。口令编码见 crypto::tplink_encode_password。
+//!   - 读取：POST `/stok=<stok>/ds`，JSON `{"method":"get", ...}`：
+//!     * `device_info.info` → device_model / sw_version（型号/固件，见 get_firmware）；
+//!     * `network.wan_status.pri_dns`/`snd_dns` → WAN DNS（见 get_ipv4_status）。
+//!
+//! 说明：较新的 Archer 机型使用 RSA+AES+签名的加密登录（xdr 的子类 c6u.py）。该加密方案
+//! 依赖 RSA/AES 大量密码学依赖，出于“最小攻击面”的产品原则，本批次**未**适配加密登录；
+//! 指纹仍可识别，加密登录机型会返回 BadCredentials 并在结论中说明。
+//!
+//! 未在真机上验证（verified_on_real_device = false）。只读。
+
+use super::adapter::{Adapter, AdapterError, Fingerprint, Session};
+use super::crypto::tplink_encode_password;
+use super::model::RouterConfig;
+use super::web::Web;
+use crate::gateway::Brand;
+use crate::http::Tls;
+use serde_json::{json, Value};
+use std::net::IpAddr;
+
+pub struct TpLinkAdapter;
+
+pub struct TpLinkSession {
+    stok: String,
+}
+impl Session for TpLinkSession {}
+
+impl Adapter for TpLinkAdapter {
+    type Session = TpLinkSession;
+
+    fn name(&self) -> &'static str {
+        "TP-Link (经典 tplogin stok)"
+    }
+    fn brand(&self) -> Brand {
+        Brand::TpLink
+    }
+    fn matches(&self, fp: &Fingerprint) -> u8 {
+        if fp.brand == Brand::TpLink {
+            85
+        } else if fp.text.contains("tplogin") || fp.text.contains("tp-link") {
+            70
+        } else {
+            0
+        }
+    }
+
+    async fn login(
+        &self,
+        addr: IpAddr,
+        _username: &str,
+        password: &str,
+    ) -> Result<TpLinkSession, AdapterError> {
+        let mut web = Web::new(addr, 80, Tls::None);
+        let body = json!({
+            "method": "do",
+            "login": { "password": tplink_encode_password(password) }
+        });
+        let r = web
+            .post_json("/", serde_json::to_vec(&body).unwrap_or_default())
+            .await
+            .map_err(|e| AdapterError::Io(e.to_string()))?;
+        let v: Value = serde_json::from_slice(&r.body)
+            .map_err(|_| AdapterError::Protocol("登录响应不是 JSON".into()))?;
+        // error_code 非 0 一般表示口令错误；部分固件不回 error_code，只看有没有 stok。
+        if let Some(code) = v.get("error_code").and_then(|c| c.as_i64()) {
+            if code != 0 {
+                return Err(AdapterError::BadCredentials);
+            }
+        }
+        match v.get("stok").and_then(|t| t.as_str()) {
+            Some(tok) if !tok.is_empty() => Ok(TpLinkSession {
+                stok: tok.to_string(),
+            }),
+            _ => Err(AdapterError::BadCredentials),
+        }
+    }
+
+    async fn read_config(&self, addr: IpAddr, session: &TpLinkSession) -> RouterConfig {
+        let mut web = Web::new(addr, 80, Tls::None);
+        let path = format!("/stok={}/ds", session.stok);
+        let mut cfg = RouterConfig::default();
+
+        // 型号/固件
+        let fw_req = json!({"method":"get","device_info":{"name":"info"}});
+        if let Ok(r) = web
+            .post_json(&path, serde_json::to_vec(&fw_req).unwrap_or_default())
+            .await
+        {
+            if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
+                if let Some(info) = v.get("device_info").and_then(|d| d.get("info")) {
+                    cfg.model = info
+                        .get("device_model")
+                        .and_then(|x| x.as_str())
+                        .map(url_unquote);
+                    cfg.firmware = info
+                        .get("sw_version")
+                        .and_then(|x| x.as_str())
+                        .map(url_unquote);
+                }
+            }
+        }
+
+        // WAN DNS
+        let net_req = json!({"method":"get","network":{"name":["wan_status","lan"]}});
+        if let Ok(r) = web
+            .post_json(&path, serde_json::to_vec(&net_req).unwrap_or_default())
+            .await
+        {
+            if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
+                if let Some(w) = v.get("network").and_then(|n| n.get("wan_status")) {
+                    let mut dns = vec![];
+                    for key in ["pri_dns", "snd_dns"] {
+                        if let Some(ip) = w
+                            .get(key)
+                            .and_then(|x| x.as_str())
+                            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+                        {
+                            if !ip.is_unspecified() {
+                                dns.push(ip);
+                            }
+                        }
+                    }
+                    if !dns.is_empty() {
+                        cfg.wan_dns = Some(dns);
+                    }
+                }
+            }
+        }
+        cfg
+    }
+}
+
+/// TP-Link 的字符串字段常被 %XX 编码，做一次最简 URL 解码。
+fn url_unquote(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(n);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unquote_works() {
+        assert_eq!(url_unquote("Archer%20C6"), "Archer C6");
+        assert_eq!(url_unquote("TL-WDR5620"), "TL-WDR5620");
+    }
+
+    #[test]
+    fn matches_brand() {
+        let a = TpLinkAdapter;
+        let fp = Fingerprint {
+            brand: Brand::TpLink,
+            title: None,
+            server: None,
+            upnp_model: None,
+            text: "tplogin.cn tl-wdr5620".into(),
+        };
+        assert_eq!(a.matches(&fp), 85);
+        assert!(!a.verified_on_real_device());
+    }
+}

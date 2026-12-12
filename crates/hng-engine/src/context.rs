@@ -22,6 +22,26 @@ pub struct Options {
     pub per_host_concurrency: usize,
     /// 全局并发上限。
     pub global_concurrency: usize,
+    /// 用户提供的路由器/光猫管理凭据（用于登录检测；用后清零）。
+    pub router_credentials: Option<RouterCredentials>,
+    /// 是否尝试少量“公开出厂默认口令”登录（默认关闭；会在路由器日志留下登录记录）。
+    pub try_default_router_password: bool,
+}
+
+/// 用户提供的路由器/光猫管理凭据。口令用 `Zeroizing` 包裹，`Debug` 时不打印明文。
+#[derive(Clone)]
+pub struct RouterCredentials {
+    pub username: String,
+    pub password: zeroize::Zeroizing<String>,
+}
+
+impl std::fmt::Debug for RouterCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouterCredentials")
+            .field("username", &self.username)
+            .field("password", &"<已隐藏>")
+            .finish()
+    }
 }
 
 impl Default for Options {
@@ -33,6 +53,8 @@ impl Default for Options {
             wifi_password: None,
             per_host_concurrency: 32,
             global_concurrency: 384,
+            router_credentials: None,
+            try_default_router_password: false,
         }
     }
 }

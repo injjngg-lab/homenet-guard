@@ -39,8 +39,9 @@ impl Drop for ScanGuard {
     }
 }
 
-/// 一键体检。`wifi_password` 可选，只在内存中评估强度。
+/// 一键体检。`wifi_password` 可选，只在内存中评估强度；`router_*` 为可选的登录检测参数。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_scan(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -48,10 +49,25 @@ async fn start_scan(
     allow_internet: bool,
     confirmed: bool,
     wifi_password: Option<String>,
+    router_user: Option<String>,
+    router_password: Option<String>,
+    try_default_router_password: Option<bool>,
 ) -> Result<Report, String> {
     // 立即包进 Zeroizing：无论后面走哪条分支返回，这块内存都会被清零。
     let wifi_password: Option<Zeroizing<String>> = wifi_password.map(Zeroizing::new);
     let wifi_password = wifi_password.filter(|p| !p.is_empty());
+    // 路由器管理密码同样立即包进 Zeroizing。
+    let router_password: Option<Zeroizing<String>> = router_password
+        .map(Zeroizing::new)
+        .filter(|p| !p.is_empty());
+    let router_credentials =
+        router_password.map(|password| hng_engine::context::RouterCredentials {
+            username: router_user
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| "admin".into()),
+            password,
+        });
+    let try_default_router_password = try_default_router_password.unwrap_or(false);
 
     if !confirmed {
         return Err("请先勾选“这是我自己的网络”。本软件只检测你自己的家庭网络。".into());
@@ -70,6 +86,8 @@ async fn start_scan(
         allow_internet,
         confirmed_own_network: confirmed,
         wifi_password,
+        router_credentials,
+        try_default_router_password,
         ..Default::default()
     };
 

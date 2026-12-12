@@ -68,10 +68,26 @@ clean 场景第一次体检后（报告应提示“第一次在这个网络体�
 加入一台新设备 .77（乐鑫 OUI，开 80 端口），用**同一个 `--data-dir`** 再体检一次：
 预期 `DEV-NEW` 黄，证据只列出 .77，其他设备不能被标记为新设备，仍然没有红色。
 
+## 登录检测实验室（run_router.sh，独立）
+
+验证路由器/光猫“登录检测”的端到端流程（与 run.sh 相互独立）：
+
+```bash
+sudo testlab/run_router.sh            # = all：xiaomi/tplink/zte/huawei/fiberhome
+sudo testlab/run_router.sh xiaomi
+```
+
+它搭一个最小的两节点网（192.168.60.0/24），网关上运行 `sim/router_mocks.py`（**精确复现**
+各适配器所依据的公开开源登录协议），电脑上用真实 hng 带 `--try-default-router-password` 登录，
+断言 GW-LOGIN 与 RT-* 结论：小米/TP-Link 登录成功读到配置（RT-PW 黄、RT-DNS 黄）、中兴登录成功
+但配置读取未适配、华为/烽火仅指纹（GW-LOGIN 灰）。详见 `docs/router-adapters.md`。
+
 ## 文件
 
 - `run.sh`：搭建网络、启动模拟服务、运行 hng、断言、清理。
 - `sim/services.py`：各角色的模拟服务（DNS、DHCP、SSDP/UPnP IGD、HTTP、telnet、RTSP、ADB、mDNS、MQTT、Redis）。
+- `sim/router_mocks.py`：各品牌路由器/光猫登录协议的模拟服务（登录检测实验室用）。
+- `run_router.sh`：登录检测端到端实验室（见上）。
 - `assert_report.py`：读取 JSON 报告，打印结论表并逐项断言（rule_id + 严重程度 + 目标设备、设备数量与类型等）。
 
 ## 没有模拟的部分
