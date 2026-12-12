@@ -1,0 +1,68 @@
+{
+  "tool_version": "0.1.0",
+  "started_at": "2026-12-12T10:00:00+08:00",
+  "finished_at": "2026-12-12T10:02:05+08:00",
+  "duration_secs": 125.4,
+  "deep_scan": false,
+  "score": 58,
+  "network": {
+    "interface": "wlan0",
+    "local_ip": "192.168.1.23",
+    "local_mac": "aa:bb:cc:00:00:23",
+    "subnet": "192.168.1.0/24",
+    "gateway_ip": "192.168.1.1",
+    "gateway_mac": "aa:bb:cc:00:00:01",
+    "dns_servers": ["192.168.1.1"],
+    "has_global_ipv6": false,
+    "wan_ip": null,
+    "cgnat": null
+  },
+  "devices": [
+    {
+      "ip": "192.168.1.1", "mac": "aa:bb:cc:00:00:01", "vendor": "TP-LINK", "random_mac": false,
+      "hostnames": [], "kind": "router", "confidence": 90, "clues": ["网关"], "model": null,
+      "open_ports": [{"port": 80, "proto": "tcp", "service": "http", "banner": null, "tags": [], "detail": "TL-WR"}],
+      "sources": ["arp"], "is_gateway": true, "is_self": false, "is_new": false
+    },
+    {
+      "ip": "192.168.1.23", "mac": "aa:bb:cc:00:00:23", "vendor": null, "random_mac": false,
+      "hostnames": ["my-laptop"], "kind": "this_computer", "confidence": 10, "clues": [], "model": null,
+      "open_ports": [], "sources": ["self"], "is_gateway": false, "is_self": true, "is_new": false
+    },
+    {
+      "ip": "192.168.1.66", "mac": "de:ad:be:ef:00:66", "vendor": "<img src=x onerror=alert(1)>", "random_mac": true,
+      "hostnames": [], "kind": "camera", "confidence": 40, "clues": [], "model": null,
+      "open_ports": [{"port": 23, "proto": "tcp", "service": "telnet", "banner": "<script>alert('pwn')</script>", "tags": ["shell"], "detail": null}],
+      "sources": ["arp", "tcp"], "is_gateway": false, "is_self": false, "is_new": true
+    }
+  ],
+  "findings": [
+    {
+      "rule_id": "EXP-TELNET", "module": "exposure", "severity": "red", "strength": "strong",
+      "title": "摄像头开放了无需密码的 Telnet",
+      "what": "192.168.1.66 的 23 端口直接给出了命令行。",
+      "risk": "同一网络中的任何人都能完全控制这台设备。",
+      "fix": "在设备设置中关闭 Telnet，或更新固件。",
+      "evidence": ["23/tcp banner: <script>alert('pwn')</script>"], "target": "192.168.1.66"
+    },
+    {
+      "rule_id": "DEV-NEW", "module": "discovery", "severity": "yellow", "strength": "medium",
+      "title": "发现 1 台上次体检时没有的设备", "what": "这些设备是第一次出现在你家网络里。",
+      "risk": "可能是蹭网者。", "fix": "逐一确认。", "evidence": [], "target": null
+    },
+    {
+      "rule_id": "WIFI-PW", "module": "wifi", "severity": "gray", "strength": "weak",
+      "title": "WiFi 密码强度未检测", "what": "没有输入 WiFi 密码。", "risk": "", "fix": "",
+      "evidence": [], "target": null
+    },
+    {
+      "rule_id": "SELF-001", "module": "self_check", "severity": "green", "strength": "weak",
+      "title": "本软件自检", "what": "本次体检中本软件对外联网 1 次。", "risk": "", "fix": "",
+      "evidence": ["所有分析在本机完成"], "target": null
+    }
+  ],
+  "netlog": [
+    {"time": "2026-12-12T10:01:00+08:00", "destination": "223.5.5.5:443", "purpose": "DNS 比对（DoH）", "bytes_sent": 512, "bytes_received": 2048}
+  ],
+  "out_of_scope": ["芯片、基带级后门：软件层面无法检测。"]
+}

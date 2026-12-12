@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HomeNet Guard 家网卫士</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="render.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="shield.svg" alt="" width="26" height="26">
+      <span>家网卫士</span>
+      <span class="brand-sub">HomeNet Guard</span>
+    </div>
+    <button type="button" id="btn-settings" class="link-btn">设置</button>
+  </header>
+
+  <main>
+    <!-- 起始页 -->
+    <section id="screen-start" class="screen" aria-labelledby="start-title">
+      <h1 id="start-title">给你家的网络做一次安全体检</h1>
+      <p class="lead">大约 1–3 分钟。所有检测都在这台电脑上完成。</p>
+
+      <div class="two-col">
+        <div class="card do">
+          <h2>本软件会做什么</h2>
+          <ul>
+            <li>扫描你家局域网里各台设备的开放端口和服务</li>
+            <li>检查路由器、光猫、WiFi 的常见安全问题</li>
+            <li>访问少量外部地址，检测 DNS / 网页 / HTTPS 是否被劫持（可关闭）</li>
+            <li>在本机加密记住设备清单，下次提醒新出现的设备</li>
+          </ul>
+        </div>
+        <div class="card dont">
+          <h2>本软件不会做什么</h2>
+          <ul>
+            <li>不上传任何数据，所有分析都在本机完成</li>
+            <li>无需注册，不收集你的个人信息</li>
+            <li>不解密、不查看你的聊天和网页内容</li>
+            <li>不扫描你家以外的网络，不监听任何网络端口</li>
+          </ul>
+        </div>
+      </div>
+
+      <form id="start-form" class="card options" autocomplete="off" novalidate>
+        <label class="check required">
+          <input type="checkbox" id="opt-confirm">
+          <span><strong>这是我自己的网络</strong>（必选。请只检测你自己家的网络）</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="opt-deep">
+          <span>深度体检（全端口，约15分钟）</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="opt-offline">
+          <span>不访问外网（劫持类检测将标为“未检测”）</span>
+        </label>
+        <div class="pw-row">
+          <label for="opt-wifi">WiFi 密码（可选）</label>
+          <input type="password" id="opt-wifi" autocomplete="off" spellcheck="false" placeholder="用于评估密码强度">
+          <p class="hint">只在本机内存中评估、不保存</p>
+        </div>
+        <p id="start-error" class="error" role="alert" hidden></p>
+        <button type="submit" id="btn-start" class="primary big" disabled>一键体检</button>
+      </form>
+    </section>
+
+    <!-- 进度页 -->
+    <section id="screen-progress" class="screen" hidden aria-live="polite">
+      <div class="progress-box card">
+        <h1>正在体检…</h1>
+        <p id="progress-stage" class="stage">准备中</p>
+        <progress id="progress-bar" max="100" value="0"></progress>
+        <p id="progress-pct" class="pct">0%</p>
+        <p class="hint" id="progress-hint">请保持电脑联网，体检期间可以正常使用电脑。</p>
+      </div>
+    </section>
+
+    <!-- 结果页 -->
+    <section id="screen-results" class="screen" hidden>
+      <div class="summary card">
+        <div id="score" class="score"><span id="score-num">0</span><small>分</small></div>
+        <div class="summary-text">
+          <h1 id="verdict"></h1>
+          <p id="meta" class="muted"></p>
+          <div class="counts">
+            <span class="count sev-red"><b id="cnt-red">0</b> 紧急</span>
+            <span class="count sev-yellow"><b id="cnt-yellow">0</b> 重要</span>
+            <span class="count sev-green"><b id="cnt-green">0</b> 正常</span>
+            <span class="count sev-gray"><b id="cnt-gray">0</b> 未检测</span>
+          </div>
+        </div>
+        <div class="summary-actions">
+          <button type="button" id="btn-export-html" class="secondary">导出报告（HTML）</button>
+          <button type="button" id="btn-export-json" class="secondary">导出报告（JSON）</button>
+          <button type="button" id="btn-rescan" class="primary">重新体检</button>
+        </div>
+      </div>
+      <p id="gray-notice" class="gray-notice" hidden></p>
+      <p id="export-msg" class="info" role="status" hidden></p>
+
+      <nav class="tabs" role="tablist">
+        <button type="button" role="tab" class="tab active" data-tab="findings">体检结果</button>
+        <button type="button" role="tab" class="tab" data-tab="devices">设备清单</button>
+        <button type="button" role="tab" class="tab" data-tab="netlog">本软件联网记录</button>
+        <button type="button" role="tab" class="tab" data-tab="scope">本产品检测不了的范围</button>
+      </nav>
+
+      <div id="tab-findings" class="tab-panel" role="tabpanel"></div>
+
+      <div id="tab-devices" class="tab-panel" role="tabpanel" hidden>
+        <table class="table">
+          <thead>
+            <tr><th>IP 地址</th><th>类型</th><th>名称 / 厂商</th><th>MAC 地址</th><th>开放端口</th><th>标记</th></tr>
+          </thead>
+          <tbody id="devices-body"></tbody>
+        </table>
+        <p class="hint">类型前带“可能是”表示识别把握不大。开启了访客网络隔离或处于休眠的设备可能发现不了。</p>
+      </div>
+
+      <div id="tab-netlog" class="tab-panel" role="tabpanel" hidden>
+        <p class="muted">本次体检中本软件访问的每一个外部地址都记录在这里，全部用于检测，没有上传你的数据。</p>
+        <table class="table">
+          <thead><tr><th>时间</th><th>目标地址</th><th>用途</th><th>发送 / 接收</th></tr></thead>
+          <tbody id="netlog-body"></tbody>
+        </table>
+        <p id="netlog-empty" class="muted" hidden>本次体检没有访问任何外部地址。</p>
+      </div>
+
+      <div id="tab-scope" class="tab-panel" role="tabpanel" hidden>
+        <p class="muted">没有任何一款软件能发现所有问题。以下范围本产品检测不了，体检通过不代表绝对安全：</p>
+        <ul id="scope-list" class="scope-list"></ul>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section id="screen-settings" class="screen" hidden>
+      <div class="card settings">
+        <h1>设置</h1>
+        <h2>清除本机数据</h2>
+        <p>删除本软件在这台电脑上保存的全部数据（加密的设备清单和网关记录），同时丢弃当前显示的报告。删除后无法恢复，下次体检会当作第一次体检。</p>
+        <div id="wipe-step1">
+          <button type="button" id="btn-wipe" class="danger">清除本机数据</button>
+        </div>
+        <div id="wipe-step2" class="confirm" hidden>
+          <p><strong>确定要清除吗？</strong>此操作无法撤销。</p>
+          <button type="button" id="btn-wipe-confirm" class="danger">确认清除</button>
+          <button type="button" id="btn-wipe-cancel" class="secondary">取消</button>
+        </div>
+        <p id="wipe-msg" class="info" role="status" hidden></p>
+        <hr>
+        <button type="button" id="btn-settings-back" class="secondary">返回</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

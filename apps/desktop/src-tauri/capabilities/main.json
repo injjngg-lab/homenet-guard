@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-capability",
+  "description": "主窗口的最小权限：只允许监听体检进度事件，以及调用本应用的三个命令。不包含 shell / http / fs 等插件权限。",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-start-scan",
+    "allow-export-report",
+    "allow-wipe-data"
+  ]
+}
