@@ -143,14 +143,20 @@ impl Adapter for TpLinkAdapter {
 }
 
 /// TP-Link 的字符串字段常被 %XX 编码，做一次最简 URL 解码。
+///
+/// 只按字节处理：输入来自设备，`%` 后面可能紧跟多字节字符，按 `&str` 下标切片会因为
+/// 不在字符边界上而崩溃。
 pub(crate) fn url_unquote(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(n);
+        if b[i] == b'%' && i + 3 <= b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h << 4 | l);
                 i += 3;
                 continue;
             }
@@ -169,6 +175,17 @@ mod tests {
     fn unquote_works() {
         assert_eq!(url_unquote("Archer%20C6"), "Archer C6");
         assert_eq!(url_unquote("TL-WDR5620"), "TL-WDR5620");
+        // 末尾的转义序列也要解码（以前的边界条件差一位）。
+        assert_eq!(url_unquote("Archer%20"), "Archer ");
+    }
+
+    #[test]
+    fn unquote_multibyte_after_percent_does_not_panic() {
+        // 模糊测试发现：'%' 后面紧跟多字节字符时按 &str 下标切片会崩溃。
+        assert_eq!(url_unquote("%中"), "%中");
+        assert_eq!(url_unquote("a%é1"), "a%é1");
+        assert_eq!(url_unquote("%"), "%");
+        assert_eq!(url_unquote("%4"), "%4");
     }
 
     #[test]
