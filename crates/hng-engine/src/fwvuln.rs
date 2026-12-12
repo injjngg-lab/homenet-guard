@@ -564,11 +564,18 @@ fn describe_aff(a: &RawAff) -> String {
     format!("{}：{}{}", a.product, vers, src)
 }
 
+/// 型号文本最多取多少个词。文本里拼了设备所有端口的详情（网页标题、Server 头等，由设备控制），
+/// 深度扫描时可以有几万个端口、上百万个词；型号总是出现在前面的 UPnP 型号/页面标题里。
+const MAX_MODEL_TOKENS: usize = 4096;
+
 /// 由型号文本生成候选型号键：整串，以及 1–3 个相邻词的组合（用于从 "TP-LINK TL-WDR5620 tplogin.cn" 中取出型号）。
 fn candidate_keys(text: &str) -> Vec<String> {
     let mut out = vec![];
+    // 用集合去重：以前用 Vec::contains，几万个词时是 O(n²)（3 万个词约 3 秒，30 万个词要几分钟）。
+    let mut seen = std::collections::HashSet::new();
     let whole = normalize_model(text);
     if usable_key(&whole) {
+        seen.insert(whole.clone());
         out.push(whole);
     }
     let toks: Vec<&str> = text
@@ -577,11 +584,12 @@ fn candidate_keys(text: &str) -> Vec<String> {
                 || matches!(c, ',' | '，' | '「' | '」' | '：' | ':' | '|' | '"' | '/')
         })
         .filter(|t| !t.is_empty())
+        .take(MAX_MODEL_TOKENS)
         .collect();
     for w in 1..=3usize {
         for win in toks.windows(w) {
             let k = normalize_model(&win.join(" "));
-            if usable_key(&k) && !out.contains(&k) {
+            if usable_key(&k) && seen.insert(k.clone()) {
                 out.push(k);
             }
         }
@@ -1090,6 +1098,20 @@ mod tests {
         );
         let none = aff(vec![], None);
         assert_eq!(judge(&none, Some("1.0"), false), Some(Confidence::Possible));
+    }
+
+    #[test]
+    fn candidate_keys_huge_text_is_fast() {
+        // 网关所有端口的详情（标题、Server 头，均由设备控制）都会拼进型号文本。
+        let text: String = (0..30_000).map(|i| format!("M{i} ")).collect();
+        let t = std::time::Instant::now();
+        let keys = candidate_keys(&text);
+        // 旧实现（Vec::contains 去重）在这里要约 3 秒（release），调试构建更久。
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        assert!(keys.len() <= 3 * MAX_MODEL_TOKENS + 1);
+        // 去重后顺序与以前一致：整串在前，然后是单词、双词、三词。
+        assert_eq!(keys[0], normalize_model(&text));
+        assert_eq!(keys[1], "M10");
     }
 
     #[test]

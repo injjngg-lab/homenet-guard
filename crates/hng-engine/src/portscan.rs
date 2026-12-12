@@ -147,12 +147,13 @@ pub async fn scan_host(
         }
     }
     open.sort_unstable();
+    let (to_probe, rest) = split_probe_set(&open);
     // 服务探测：每台设备串行进行少量并发，避免压垮低端设备。
     // 每台设备的服务探测有总时限：“所有端口都接受连接、然后每个都慢吞吞回应”的设备（tarpit）
     // 不能把整个体检拖上几十分钟。超时的端口仍如实列为开放，只是没有识别出服务。
     let deadline = tokio::time::Instant::now() + probe_budget(ctx.opts.deep);
     let sem = Arc::new(Semaphore::new(4));
-    let futs = open.iter().map(|&p| {
+    let futs = to_probe.iter().map(|&p| {
         let sem = sem.clone();
         async move {
             let addr = SocketAddr::new(ip, p);
@@ -165,7 +166,35 @@ pub async fn scan_host(
                 .unwrap_or_else(|_| unprobed(addr))
         }
     });
-    futures::future::join_all(futs).await
+    let mut out = futures::future::join_all(futs).await;
+    out.extend(rest.into_iter().map(|port| OpenPort {
+        port,
+        proto: "tcp".into(),
+        service: guess_service(port).into(),
+        banner: None,
+        tags: vec![],
+        detail: None,
+    }));
+    out.sort_by_key(|p| p.port);
+    out
+}
+
+/// 每台设备最多做服务探测的端口数。
+///
+/// 每个端口的探测要几秒（等欢迎信息、HTTP/TLS 请求）。恶意设备（或“端口欺骗”蜜罐）可以让
+/// 所有端口都显示开放：深度扫描时 65535 个端口 × 数秒 ÷ 4 路并发 ≈ 一整天，体检永远结束不了。
+/// 超过上限时优先探测常见端口，其余只按端口号猜服务、不连接。
+pub(crate) const MAX_PROBED_PORTS: usize = 256;
+
+pub(crate) fn split_probe_set(open: &[u16]) -> (Vec<u16>, Vec<u16>) {
+    if open.len() <= MAX_PROBED_PORTS {
+        return (open.to_vec(), vec![]);
+    }
+    let (mut common, mut other): (Vec<u16>, Vec<u16>) =
+        open.iter().partition(|p| COMMON_PORTS.contains(p));
+    common.append(&mut other);
+    let rest = common.split_off(MAX_PROBED_PORTS);
+    (common, rest)
 }
 
 /// 每台设备服务探测的总时限。
@@ -213,24 +242,14 @@ pub async fn probe(addr: SocketAddr) -> OpenPort {
         554 | 8554 | 10554 => rtsp_probe(addr, &mut op).await,
         6379 => {
             if let Some(r) = exchange(addr, b"PING\r\n", Duration::from_secs(2)).await {
-                let s = String::from_utf8_lossy(&r);
-                op.service = "redis".into();
-                if s.starts_with("+PONG") {
-                    op.tags.push("unauth".into());
-                } else if s.contains("NOAUTH") || s.contains("AUTH") {
-                    op.tags.push("auth_required".into());
-                }
+                classify_redis(&mut op, &r);
             }
         }
         1883 => mqtt_probe(addr, &mut op).await,
         5555 => adb_probe(addr, &mut op).await,
         11211 => {
             if let Some(r) = exchange(addr, b"version\r\n", Duration::from_secs(2)).await {
-                if r.starts_with(b"VERSION") {
-                    op.service = "memcached".into();
-                    op.tags.push("unauth".into());
-                    op.detail = Some(clean_text(&r, 60));
-                }
+                classify_memcached(&mut op, &r);
             }
         }
         _ => {}
@@ -266,7 +285,14 @@ async fn read_banner(addr: SocketAddr, wait: Duration) -> Option<Vec<u8>> {
                 // telnet 协商：拒绝所有选项，促使对方给出登录提示。
                 let reply = telnet_refuse(&buf[..n]);
                 if !reply.is_empty() {
-                    let _ = s.write_all(&reply).await;
+                    // 对方可以只发协商、从不读取：发送缓冲区满后 write_all 会永远阻塞，
+                    // 所以写也必须受同一个截止时间约束。
+                    if tokio::time::timeout_at(deadline, s.write_all(&reply))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 if got.len() > 4096 {
                     break;
@@ -282,7 +308,7 @@ async fn read_banner(addr: SocketAddr, wait: Duration) -> Option<Vec<u8>> {
 }
 
 /// 对 telnet IAC 协商一律回复拒绝（DO→WONT，WILL→DONT）。
-fn telnet_refuse(b: &[u8]) -> Vec<u8> {
+pub(crate) fn telnet_refuse(b: &[u8]) -> Vec<u8> {
     let mut out = vec![];
     let mut i = 0;
     while i + 2 < b.len() {
@@ -331,7 +357,7 @@ pub fn strip_telnet(b: &[u8]) -> Vec<u8> {
     out
 }
 
-fn classify_banner(op: &mut OpenPort, clean: &str, raw: &[u8]) {
+pub(crate) fn classify_banner(op: &mut OpenPort, clean: &str, raw: &[u8]) {
     let l = clean.to_lowercase();
     if l.starts_with("ssh-") {
         op.service = "ssh".into();
@@ -393,7 +419,10 @@ async fn exchange(addr: SocketAddr, send: &[u8], timeout: Duration) -> Option<Ve
         .await
         .ok()?
         .ok()?;
-    s.write_all(send).await.ok()?;
+    tokio::time::timeout(timeout, s.write_all(send))
+        .await
+        .ok()?
+        .ok()?;
     let mut buf = vec![0u8; 2048];
     let n = tokio::time::timeout(timeout, s.read(&mut buf))
         .await
@@ -468,22 +497,44 @@ async fn rtsp_probe(addr: SocketAddr, op: &mut OpenPort) {
     let url = format!("rtsp://{}:{}/", addr.ip(), addr.port());
     let req = format!("DESCRIBE {url} RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\nUser-Agent: HomeNetGuard\r\n\r\n");
     if let Some(r) = exchange(addr, req.as_bytes(), Duration::from_secs(3)).await {
-        let s = String::from_utf8_lossy(&r);
-        if s.starts_with("RTSP/1.0") {
-            op.service = "rtsp".into();
-            let code: u16 = s
-                .split_whitespace()
-                .nth(1)
-                .and_then(|c| c.parse().ok())
-                .unwrap_or(0);
-            if code == 200 && s.contains("m=video") {
-                op.tags.push("unauth".into());
-            } else if code == 401 || code == 403 {
-                op.tags.push("auth_required".into());
-            }
-            if let Some(line) = s.lines().find(|l| l.to_lowercase().starts_with("server:")) {
-                op.detail = Some(clean_text(line.as_bytes(), 80));
-            }
+        classify_rtsp(op, &r);
+    }
+}
+
+pub(crate) fn classify_redis(op: &mut OpenPort, r: &[u8]) {
+    let s = String::from_utf8_lossy(r);
+    op.service = "redis".into();
+    if s.starts_with("+PONG") {
+        op.tags.push("unauth".into());
+    } else if s.contains("NOAUTH") || s.contains("AUTH") {
+        op.tags.push("auth_required".into());
+    }
+}
+
+pub(crate) fn classify_memcached(op: &mut OpenPort, r: &[u8]) {
+    if r.starts_with(b"VERSION") {
+        op.service = "memcached".into();
+        op.tags.push("unauth".into());
+        op.detail = Some(clean_text(r, 60));
+    }
+}
+
+pub(crate) fn classify_rtsp(op: &mut OpenPort, r: &[u8]) {
+    let s = String::from_utf8_lossy(r);
+    if s.starts_with("RTSP/1.0") {
+        op.service = "rtsp".into();
+        let code: u16 = s
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        if code == 200 && s.contains("m=video") {
+            op.tags.push("unauth".into());
+        } else if code == 401 || code == 403 {
+            op.tags.push("auth_required".into());
+        }
+        if let Some(line) = s.lines().find(|l| l.to_lowercase().starts_with("server:")) {
+            op.detail = Some(clean_text(line.as_bytes(), 80));
         }
     }
 }
@@ -495,13 +546,17 @@ async fn mqtt_probe(addr: SocketAddr, op: &mut OpenPort) {
         b'n', b'g',
     ];
     if let Some(r) = exchange(addr, &pkt, Duration::from_secs(3)).await {
-        if r.len() >= 4 && r[0] == 0x20 && r[1] == 0x02 {
-            op.service = "mqtt".into();
-            if r[3] == 0x00 {
-                op.tags.push("unauth".into());
-            } else {
-                op.tags.push("auth_required".into());
-            }
+        classify_mqtt(op, &r);
+    }
+}
+
+pub(crate) fn classify_mqtt(op: &mut OpenPort, r: &[u8]) {
+    if r.len() >= 4 && r[0] == 0x20 && r[1] == 0x02 {
+        op.service = "mqtt".into();
+        if r[3] == 0x00 {
+            op.tags.push("unauth".into());
+        } else {
+            op.tags.push("auth_required".into());
         }
     }
 }
@@ -520,22 +575,26 @@ async fn adb_probe(addr: SocketAddr, op: &mut OpenPort) {
     m.extend_from_slice(&(cmd ^ 0xffffffff).to_le_bytes());
     m.extend_from_slice(payload);
     if let Some(r) = exchange(addr, &m, Duration::from_secs(3)).await {
-        if r.len() >= 4 {
-            match &r[0..4] {
-                b"CNXN" => {
-                    op.service = "adb".into();
-                    op.tags.push("unauth".into());
-                    op.tags.push("shell".into());
-                    if r.len() > 24 {
-                        op.detail = Some(clean_text(&r[24..], 100));
-                    }
+        classify_adb(op, &r);
+    }
+}
+
+pub(crate) fn classify_adb(op: &mut OpenPort, r: &[u8]) {
+    if r.len() >= 4 {
+        match &r[0..4] {
+            b"CNXN" => {
+                op.service = "adb".into();
+                op.tags.push("unauth".into());
+                op.tags.push("shell".into());
+                if r.len() > 24 {
+                    op.detail = Some(clean_text(&r[24..], 100));
                 }
-                b"AUTH" => {
-                    op.service = "adb".into();
-                    op.tags.push("auth_required".into());
-                }
-                _ => {}
             }
+            b"AUTH" => {
+                op.service = "adb".into();
+                op.tags.push("auth_required".into());
+            }
+            _ => {}
         }
     }
 }
@@ -561,6 +620,77 @@ mod tests {
         assert!(!looks_like_open_shell("HG8546M Login:"));
         assert!(!looks_like_open_shell("Password:"));
     }
+    fn op(port: u16) -> OpenPort {
+        OpenPort {
+            port,
+            proto: "tcp".into(),
+            service: guess_service(port).into(),
+            banner: None,
+            tags: vec![],
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn protocol_classifiers() {
+        let mut o = op(6379);
+        classify_redis(&mut o, b"+PONG\r\n");
+        assert_eq!(o.tags, ["unauth"]);
+        let mut o = op(6379);
+        classify_redis(&mut o, b"-NOAUTH Authentication required.\r\n");
+        assert_eq!(o.tags, ["auth_required"]);
+        let mut o = op(554);
+        classify_rtsp(
+            &mut o,
+            b"RTSP/1.0 401 Unauthorized\r\nServer: \x1b<script>\r\n\r\n",
+        );
+        assert_eq!(o.tags, ["auth_required"]);
+        assert!(!o.detail.unwrap().contains('\x1b'));
+        let mut o = op(1883);
+        classify_mqtt(&mut o, &[0x20, 0x02, 0x00, 0x00]);
+        assert_eq!(o.tags, ["unauth"]);
+        let mut o = op(1883);
+        classify_mqtt(&mut o, &[0x20, 0x02]);
+        assert!(o.tags.is_empty());
+        let mut o = op(5555);
+        classify_adb(&mut o, b"CNXN");
+        assert_eq!(o.tags, ["unauth", "shell"]);
+        let mut o = op(11211);
+        classify_memcached(&mut o, b"VERSION 1.6.21\r\n");
+        assert_eq!(o.detail.as_deref(), Some("VERSION 1.6.21"));
+    }
+
+    #[tokio::test]
+    async fn hostile_telnet_flood_is_bounded() {
+        // 只发 IAC 协商、从不读取的设备：读取必须在截止时间内结束，且数据量有上限。
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let flood = [0xFFu8, 0xFD, 0x01].repeat(1 << 16);
+            loop {
+                if s.write_all(&flood).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let start = std::time::Instant::now();
+        let got = read_banner(addr, Duration::from_millis(500)).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(got.len() <= 4096 + 2048);
+    }
+
+    #[test]
+    fn probe_set_is_capped_and_prefers_common_ports() {
+        let all: Vec<u16> = (1..=65535).collect();
+        let (probe, rest) = split_probe_set(&all);
+        assert_eq!(probe.len(), MAX_PROBED_PORTS);
+        assert_eq!(probe.len() + rest.len(), all.len());
+        assert!(probe.contains(&80) && probe.contains(&23) && probe.contains(&554));
+        let few = [22u16, 80, 40000];
+        assert_eq!(split_probe_set(&few), (few.to_vec(), vec![]));
+    }
+
     #[test]
     fn port_list_sane() {
         let l = port_list(false);

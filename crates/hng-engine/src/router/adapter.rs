@@ -61,10 +61,14 @@ impl Fingerprint {
         for p in &d.open_ports {
             if let Some(detail) = &p.detail {
                 let dl = detail.to_lowercase();
-                if let Some(idx) = dl.find("标题:") {
+                // 下标必须在与 detail 等长的字符串上找：to_lowercase() 会改变部分字符的字节长度
+                // （如 'İ'），在 dl 上找到的下标拿去切 detail 会错位，甚至落在多字节字符中间而崩溃。
+                // 设备返回的 Server 头/页面标题都会进入 detail，属于不可信输入。
+                let al = detail.to_ascii_lowercase();
+                if let Some(idx) = al.find("标题:") {
                     title = Some(detail[idx..].trim_start_matches("标题:").trim().to_string());
                 }
-                if let Some(idx) = dl.find("server:") {
+                if let Some(idx) = al.find("server:") {
                     server = Some(detail[idx + "server:".len()..].trim().to_string());
                 }
                 text.push(' ');
@@ -225,5 +229,47 @@ pub trait Adapter {
         _new: &str,
     ) -> Result<(), AdapterError> {
         Err(AdapterError::WriteUnsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::OpenPort;
+
+    fn dev_with_detail(detail: &str) -> Device {
+        let mut d = Device::new("192.168.1.1".parse().unwrap());
+        d.open_ports.push(OpenPort {
+            port: 80,
+            proto: "tcp".into(),
+            service: "http".into(),
+            banner: None,
+            tags: vec![],
+            detail: Some(detail.into()),
+        });
+        d
+    }
+
+    #[test]
+    fn fingerprint_hostile_case_folding_does_not_panic() {
+        // 模糊测试发现：'İ' 小写后变长，dl 上的下标拿去切 detail 会落在“标”字中间而崩溃。
+        // detail 里的 Server 头和页面标题都由设备控制。
+        let d = dev_with_detail("HTTP 200；Server: İİİİİİİİİİİİİİİİİİİİ；标题: 路由器");
+        let fp = Fingerprint::from_device(&d, None);
+        assert_eq!(fp.title.as_deref(), Some("路由器"));
+        assert!(fp.server.unwrap().starts_with("İİ"));
+        let d = dev_with_detail("İİİİ标题: 中文");
+        assert_eq!(
+            Fingerprint::from_device(&d, None).title.as_deref(),
+            Some("中文")
+        );
+    }
+
+    #[test]
+    fn fingerprint_title_and_server() {
+        let d = dev_with_detail("HTTP 200；Server: lighttpd；标题: MiWiFi");
+        let fp = Fingerprint::from_device(&d, None);
+        assert_eq!(fp.server.as_deref(), Some("lighttpd；标题: MiWiFi"));
+        assert_eq!(fp.title.as_deref(), Some("MiWiFi"));
     }
 }

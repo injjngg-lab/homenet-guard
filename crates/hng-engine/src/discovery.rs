@@ -140,56 +140,7 @@ pub async fn mdns(ctx: &Context) -> BTreeMap<Ipv4Addr, MdnsInfo> {
             continue;
         };
         let info = out.entry(src).or_default();
-        let mut new_types = vec![];
-        for r in msg.answers.iter().chain(msg.additionals.iter()) {
-            let rname = r.name.to_utf8();
-            match &r.data {
-                RData::PTR(p) => {
-                    let target = p.0.to_utf8();
-                    if rname.starts_with("_services._dns-sd") {
-                        // 服务类型枚举结果：再问一次具体实例。
-                        if asked_types.insert(target.clone()) {
-                            new_types.push(target);
-                        }
-                    } else {
-                        push_unique(&mut info.services, service_of(&rname));
-                        let inst = target.split("._").next().unwrap_or("").to_string();
-                        push_unique(&mut info.instance_names, clean_text(inst.as_bytes(), 60));
-                    }
-                }
-                RData::SRV(s) => {
-                    push_unique(
-                        &mut info.hostnames,
-                        s.target
-                            .to_utf8()
-                            .trim_end_matches('.')
-                            .trim_end_matches(".local")
-                            .to_string(),
-                    );
-                    push_unique(&mut info.services, service_of(&rname));
-                }
-                RData::A(_) => {
-                    push_unique(
-                        &mut info.hostnames,
-                        rname
-                            .trim_end_matches('.')
-                            .trim_end_matches(".local")
-                            .to_string(),
-                    );
-                }
-                RData::TXT(t) => {
-                    for kv in t.txt_data.iter() {
-                        let s = String::from_utf8_lossy(kv);
-                        for key in ["md=", "model=", "am=", "ty=", "usb_MDL=", "product="] {
-                            if let Some(v) = s.strip_prefix(key) {
-                                push_unique(&mut info.models, clean_text(v.as_bytes(), 60));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        let new_types = apply_mdns_message(info, &msg, &mut asked_types);
         if !new_types.is_empty() {
             let mut m = Message::new(0, MessageType::Query, OpCode::Query);
             for t in new_types.iter().take(10) {
@@ -208,6 +159,71 @@ pub async fn mdns(ctx: &Context) -> BTreeMap<Ipv4Addr, MdnsInfo> {
     out
 }
 
+/// 每台设备每类 mDNS/SSDP 信息最多保留的条数。恶意设备可以在收包窗口内不停发包，
+/// 不设上限会让列表无限增长（且 push_unique 去重是 O(n²)），还会把报告撑爆。
+pub(crate) const MAX_ITEMS_PER_DEVICE: usize = 32;
+/// 最多追问的服务类型数（防止被诱导无限发送查询）。
+const MAX_ASKED_TYPES: usize = 128;
+
+/// 把一个 mDNS 报文中的信息合并进 `info`，返回需要追问的新服务类型。纯函数，便于模糊测试。
+pub(crate) fn apply_mdns_message(
+    info: &mut MdnsInfo,
+    msg: &Message,
+    asked_types: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut new_types = vec![];
+    for r in msg.answers.iter().chain(msg.additionals.iter()) {
+        let rname = r.name.to_utf8();
+        match &r.data {
+            RData::PTR(p) => {
+                let target = p.0.to_utf8();
+                if rname.starts_with("_services._dns-sd") {
+                    // 服务类型枚举结果：再问一次具体实例。
+                    if asked_types.len() < MAX_ASKED_TYPES && asked_types.insert(target.clone()) {
+                        new_types.push(target);
+                    }
+                } else {
+                    push_unique(&mut info.services, service_of(&rname));
+                    let inst = target.split("._").next().unwrap_or("").to_string();
+                    push_unique(&mut info.instance_names, clean_text(inst.as_bytes(), 60));
+                }
+            }
+            RData::SRV(s) => {
+                push_unique(
+                    &mut info.hostnames,
+                    s.target
+                        .to_utf8()
+                        .trim_end_matches('.')
+                        .trim_end_matches(".local")
+                        .to_string(),
+                );
+                push_unique(&mut info.services, service_of(&rname));
+            }
+            RData::A(_) => {
+                push_unique(
+                    &mut info.hostnames,
+                    rname
+                        .trim_end_matches('.')
+                        .trim_end_matches(".local")
+                        .to_string(),
+                );
+            }
+            RData::TXT(t) => {
+                for kv in t.txt_data.iter() {
+                    let s = String::from_utf8_lossy(kv);
+                    for key in ["md=", "model=", "am=", "ty=", "usb_MDL=", "product="] {
+                        if let Some(v) = s.strip_prefix(key) {
+                            push_unique(&mut info.models, clean_text(v.as_bytes(), 60));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    new_types
+}
+
 fn service_of(name: &str) -> String {
     // "Living Room._airplay._tcp.local." -> "_airplay._tcp"
     let parts: Vec<&str> = name.trim_end_matches('.').split('.').collect();
@@ -219,12 +235,12 @@ fn service_of(name: &str) -> String {
     }
 }
 
-/// 每台设备每类信息最多保留的条数：恶意设备可以在几秒内发出成千上万个不同的应答。
-const MAX_PER_DEVICE: usize = 16;
-
 fn push_unique(v: &mut Vec<String>, s: String) {
+    if v.len() >= MAX_ITEMS_PER_DEVICE {
+        return;
+    }
     let s = clean_text(s.trim().as_bytes(), 200);
-    if !s.is_empty() && v.len() < MAX_PER_DEVICE && !v.contains(&s) {
+    if !s.is_empty() && !v.contains(&s) {
         v.push(s);
     }
 }
@@ -240,6 +256,27 @@ pub struct SsdpInfo {
     pub model_number: Option<String>,
     pub device_type: Option<String>,
     pub serial_present: bool,
+}
+
+/// 把一个 SSDP 回应（HTTP 风格的头部）合并进 `info`。纯函数，便于模糊测试。
+///
+/// 只保留指向回应者自己的 LOCATION（其他地址反正不会被访问）：否则恶意设备可以先发一串
+/// 无效地址把列表占满，挤掉真正的描述文件地址。
+pub(crate) fn apply_ssdp_response(info: &mut SsdpInfo, src: Ipv4Addr, data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let v = clean_text(v.trim().as_bytes(), 200);
+            match k.trim().to_ascii_lowercase().as_str() {
+                "location" if parse_location(src, &v).is_some() => {
+                    push_unique(&mut info.locations, v)
+                }
+                "server" => push_unique(&mut info.servers, v),
+                "st" | "nt" => push_unique(&mut info.sts, v),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// SSDP 发现：M-SEARCH ssdp:all，收集回应，再读取每台设备的 UPnP 描述文件。
@@ -284,19 +321,7 @@ pub async fn ssdp(ctx: &Context) -> BTreeMap<Ipv4Addr, SsdpInfo> {
         if ctx.scope.check(IpAddr::V4(src)).is_err() {
             continue;
         }
-        let text = String::from_utf8_lossy(&buf[..n]).to_string();
-        let info = out.entry(src).or_default();
-        for line in text.lines() {
-            if let Some((k, v)) = line.split_once(':') {
-                let v = clean_text(v.trim().as_bytes(), 200);
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "location" => push_unique(&mut info.locations, v),
-                    "server" => push_unique(&mut info.servers, v),
-                    "st" | "nt" => push_unique(&mut info.sts, v),
-                    _ => {}
-                }
-            }
-        }
+        apply_ssdp_response(out.entry(src).or_default(), src, &buf[..n]);
     }
     // 读取描述文件（只读，限制大小；只访问本网段内、端口与 SSDP 回应一致的地址）。
     // 各设备并行读取：一台故意慢吞吞回应的设备不能把其他设备（以及整个体检）拖住。
@@ -383,10 +408,27 @@ pub async fn fetch_description(ctx: &Context, ip: Ipv4Addr, loc: &str) -> Option
 /// 取第一个指定标签的文本（容忍命名空间前缀）。用正则而不是完整 XML 解析：输入来自不可信设备，
 /// 只需要几个简单字段，越简单越不容易出问题。
 pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let re = regex::Regex::new(&format!(
-        r"(?s)<(?:[A-Za-z0-9_]+:)?{tag}(?:\s[^>]*)?>([^<]*)</(?:[A-Za-z0-9_]+:)?{tag}\s*>"
-    ))
-    .ok()?;
+    // 编译好的正则按标签名缓存：读端口映射表时每条 SOAP 应答要取 8 个标签、最多 512 条，
+    // 每次都重新编译正则很慢。调用方传入的标签名都是常量，缓存不会无限增长。
+    static CACHE: once_cell::sync::Lazy<
+        std::sync::Mutex<std::collections::HashMap<String, regex::Regex>>,
+    > = once_cell::sync::Lazy::new(Default::default);
+    let re = {
+        let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        match c.get(tag) {
+            Some(re) => re.clone(),
+            None => {
+                let re = regex::Regex::new(&format!(
+                    r"(?s)<(?:[A-Za-z0-9_]+:)?{}(?:\s[^>]*)?>([^<]*)</(?:[A-Za-z0-9_]+:)?{}\s*>",
+                    regex::escape(tag),
+                    regex::escape(tag)
+                ))
+                .ok()?;
+                c.insert(tag.to_string(), re.clone());
+                re
+            }
+        }
+    };
     let raw = re.captures(xml)?.get(1)?.as_str();
     let s = raw
         .replace("&lt;", "<")
@@ -608,6 +650,57 @@ mod tests {
             "_airplay._tcp"
         );
     }
+    #[test]
+    fn ssdp_lists_are_capped_and_filtered() {
+        let ip: Ipv4Addr = "192.168.1.50".parse().unwrap();
+        let mut info = SsdpInfo::default();
+        // 恶意设备在收包窗口内狂发回应：先是一大堆指向外网/file:// 的 LOCATION。
+        for i in 0..5000 {
+            let pkt = format!(
+                "HTTP/1.1 200 OK\r\nLOCATION: http://8.8.8.8/{i}.xml\r\nLOCATION: file:///{i}\r\nSERVER: s{i}\r\nST: st{i}\r\n\r\n"
+            );
+            apply_ssdp_response(&mut info, ip, pkt.as_bytes());
+        }
+        apply_ssdp_response(
+            &mut info,
+            ip,
+            b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.50:49152/desc.xml\r\n\r\n",
+        );
+        assert_eq!(info.locations, ["http://192.168.1.50:49152/desc.xml"]);
+        assert_eq!(info.servers.len(), MAX_ITEMS_PER_DEVICE);
+        assert_eq!(info.sts.len(), MAX_ITEMS_PER_DEVICE);
+    }
+
+    #[test]
+    fn mdns_lists_are_capped() {
+        use hickory_proto::rr::rdata::{PTR, SRV};
+        use hickory_proto::rr::Record;
+        let mut msg = Message::new(0, MessageType::Response, OpCode::Query);
+        for i in 0..400 {
+            let n = Name::from_ascii(format!("h{i}._http._tcp.local.")).unwrap();
+            let t = Name::from_ascii(format!("host{i}.local.")).unwrap();
+            msg.add_answer(Record::from_rdata(
+                n,
+                120,
+                RData::SRV(SRV::new(0, 0, 80, t)),
+            ));
+            let st = Name::from_ascii("_services._dns-sd._udp.local.").unwrap();
+            let ty = Name::from_ascii(format!("_t{i}._tcp.local.")).unwrap();
+            msg.add_answer(Record::from_rdata(st, 120, RData::PTR(PTR(ty))));
+        }
+        let b = msg.to_vec().unwrap();
+        let msg = Message::from_vec(&b).unwrap();
+        let mut info = MdnsInfo::default();
+        let mut asked = HashSet::new();
+        let mut total_new = 0;
+        for _ in 0..10 {
+            total_new += apply_mdns_message(&mut info, &msg, &mut asked).len();
+        }
+        assert_eq!(info.hostnames.len(), MAX_ITEMS_PER_DEVICE);
+        assert!(info.services.len() <= MAX_ITEMS_PER_DEVICE);
+        assert_eq!(total_new, MAX_ASKED_TYPES);
+    }
+
     #[test]
     fn nbstat() {
         let mut b = vec![0u8; 57];

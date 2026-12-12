@@ -97,3 +97,67 @@ pub async fn udp_query(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from() -> SocketAddr {
+        "192.168.1.1:53".parse().unwrap()
+    }
+
+    #[test]
+    fn parses_real_answer() {
+        let (id, q) = build_query("www.baidu.com", RecordType::A, true).unwrap();
+        let mut m = Message::from_vec(&q).unwrap();
+        m.metadata.message_type = MessageType::Response;
+        let name = Name::from_ascii("www.baidu.com.").unwrap();
+        m.add_answer(hickory_proto::rr::Record::from_rdata(
+            name,
+            60,
+            RData::A(hickory_proto::rr::rdata::A::new(180, 101, 49, 12)),
+        ));
+        let (rid, a) = parse_answer(&m.to_vec().unwrap(), from(), 1).unwrap();
+        assert_eq!(rid, id);
+        assert_eq!(a.ips, vec![IpAddr::from([180, 101, 49, 12])]);
+    }
+
+    #[test]
+    fn compression_pointer_loops_terminate() {
+        // 压缩指针指向自己 / 两个指针互指 / 指向报文之外：解析必须报错返回，不能死循环或崩溃。
+        let hdr = |qd: u16, an: u16| {
+            let mut h = vec![0x12, 0x34, 0x81, 0x80];
+            h.extend_from_slice(&qd.to_be_bytes());
+            h.extend_from_slice(&an.to_be_bytes());
+            h.extend_from_slice(&[0, 0, 0, 0]);
+            h
+        };
+        let mut self_loop = hdr(1, 0);
+        self_loop.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
+        let mut mutual = hdr(1, 0);
+        mutual.extend_from_slice(&[0xC0, 0x0E, 0xC0, 0x0C, 0, 1, 0, 1]);
+        let mut outside = hdr(1, 0);
+        outside.extend_from_slice(&[0xFF, 0xFF, 0, 1, 0, 1]);
+        let mut answer_loop = hdr(0, 1);
+        answer_loop.extend_from_slice(&[0xC0, 0x0C, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 0x0C]);
+        // 很长的指针链（每个标签都指向前一个），总长度不能超过 255 字节的限制。
+        let mut chain = hdr(1, 0);
+        chain.extend_from_slice(&[1, b'a', 0]);
+        for i in 0..400u16 {
+            let prev = 12 + if i == 0 { 0 } else { 3 + (i - 1) * 4 };
+            chain.extend_from_slice(&[1, b'a']);
+            chain.extend_from_slice(&(0xC000 | prev).to_be_bytes());
+        }
+        chain.extend_from_slice(&[0, 1, 0, 1]);
+        for b in [self_loop, mutual, outside, answer_loop, chain] {
+            let _ = parse_answer(&b, from(), 1);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn arbitrary_bytes_never_panic(b in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..600)) {
+            let _ = parse_answer(&b, from(), 0);
+        }
+    }
+}

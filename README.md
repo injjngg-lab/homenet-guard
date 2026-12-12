@@ -181,6 +181,7 @@ gh attestation verify <下载的文件> --repo injjngg-lab/homenet-guard
 ## 更多文档
 
 - [架构说明](docs/ARCHITECTURE.md)：模块与源文件对应关系、检测范围边界、权限模型、本地存储。
+- [模糊测试](docs/FUZZING.md)：对所有不可信输入解析器做 cargo-fuzz 模糊测试的方法与目标一览。
 
 ## 许可证
 

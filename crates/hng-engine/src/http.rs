@@ -223,6 +223,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 8192];
+    let mut progress = ResponseProgress::default();
     loop {
         let n = match s.read(&mut chunk).await {
             Ok(0) => break,
@@ -237,10 +238,8 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             buf.truncate(req.max_bytes);
             break;
         }
-        if let Some(done) = response_complete(&buf) {
-            if done {
-                break;
-            }
+        if progress.update(&buf) == Some(true) {
+            break;
         }
     }
     let recv = buf.len() as u64;
@@ -252,26 +251,90 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// 判断是否已读完（有 Content-Length 或 chunked 结束），避免等待对方关闭连接。
+#[cfg(test)]
 fn response_complete(buf: &[u8]) -> Option<bool> {
-    let pos = find(buf, b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
-    let body = &buf[pos + 4..];
+    ResponseProgress::default().update(buf)
+}
+
+/// 响应头的结束方式（解析一次后缓存）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyEnd {
+    Length(usize),
+    Chunked,
+    Empty,
+    UntilClose,
+}
+
+/// 增量判断响应是否读完。
+///
+/// 设备可以每个 TCP 段只发 1 个字节：如果每次读到数据都从头重新扫描整个缓冲区，
+/// 总耗时是 O(n²)（512 KB 时约 10¹¹ 次比较，CPU 一直空转到超时）。这里只扫描新到的数据。
+#[derive(Debug, Default)]
+pub(crate) struct ResponseProgress {
+    /// 已确认不含头部结束标记的前缀长度。
+    scanned: usize,
+    head_end: Option<usize>,
+    end: Option<BodyEnd>,
+    /// chunked 结束标记的已扫描前缀长度（相对于 body）。
+    chunk_scanned: usize,
+}
+
+impl ResponseProgress {
+    pub(crate) fn update(&mut self, buf: &[u8]) -> Option<bool> {
+        if self.head_end.is_none() {
+            // 回退 3 字节：标记可能跨两次读取。
+            let from = self.scanned.saturating_sub(3);
+            match find(&buf[from..], b"\r\n\r\n") {
+                Some(p) => {
+                    let pos = from + p;
+                    self.head_end = Some(pos);
+                    self.end = Some(body_end(&buf[..pos]));
+                }
+                None => {
+                    self.scanned = buf.len();
+                    return None;
+                }
+            }
+        }
+        let pos = self.head_end?;
+        let body = &buf[pos + 4..];
+        match self.end? {
+            BodyEnd::Length(n) => Some(body.len() >= n),
+            BodyEnd::Chunked => {
+                let from = self.chunk_scanned.saturating_sub(4);
+                if find(&body[from..], b"0\r\n\r\n").is_some() {
+                    Some(true)
+                } else {
+                    self.chunk_scanned = body.len();
+                    Some(false)
+                }
+            }
+            BodyEnd::Empty => Some(true),
+            BodyEnd::UntilClose => None,
+        }
+    }
+}
+
+fn body_end(head: &[u8]) -> BodyEnd {
+    let head = String::from_utf8_lossy(head).to_lowercase();
     for line in head.lines() {
         if let Some(v) = line.strip_prefix("content-length:") {
-            let n: usize = v.trim().parse().ok()?;
-            return Some(body.len() >= n);
+            return match v.trim().parse::<usize>() {
+                Ok(n) => BodyEnd::Length(n),
+                Err(_) => BodyEnd::UntilClose,
+            };
         }
         if line.starts_with("transfer-encoding:") && line.contains("chunked") {
-            return Some(find(body, b"0\r\n\r\n").is_some());
+            return BodyEnd::Chunked;
         }
     }
     if head.starts_with("http/1.1 204")
         || head.starts_with("http/1.1 304")
         || head.starts_with("http/1.0 204")
     {
-        return Some(true);
+        return BodyEnd::Empty;
     }
-    None
+    BodyEnd::UntilClose
 }
 
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
@@ -381,6 +444,97 @@ mod tests {
             Some("中文")
         );
     }
+    #[test]
+    fn byte_at_a_time_response_is_linear() {
+        // 设备每个 TCP 段只发 1 个字节：每次都从头扫描是 O(n²)。这里逐字节喂 256 KB，
+        // 旧实现需要约 3×10¹⁰ 次比较（调试构建下要跑好几分钟），新实现是线性的。
+        let mut raw = b"HTTP/1.1 200 OK\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 256 * 1024));
+        let mut p = ResponseProgress::default();
+        for n in 1..=raw.len() {
+            assert_eq!(p.update(&raw[..n]), None);
+        }
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 256 * 1024));
+        let mut p = ResponseProgress::default();
+        for n in 1..=raw.len() {
+            assert_ne!(p.update(&raw[..n]), Some(true));
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(p.update(&raw), Some(true));
+    }
+
+    #[test]
+    fn content_length_and_no_body() {
+        let r = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel";
+        assert_eq!(response_complete(r), Some(false));
+        assert_eq!(
+            response_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"),
+            Some(true)
+        );
+        assert_eq!(
+            response_complete(b"HTTP/1.1 204 No Content\r\n\r\n"),
+            Some(true)
+        );
+        assert_eq!(
+            response_complete(b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n"),
+            None
+        );
+        assert_eq!(response_complete(b"HTTP/1.1 200 OK\r\n"), None);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// 增量判断与一次性判断结果一致（无论数据如何被切分）。
+        #[test]
+        fn incremental_matches_one_shot(
+            head in proptest::sample::select(vec![
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n"[..],
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+                &b"HTTP/1.0 200 OK\r\n\r\n"[..],
+                &b"HTTP/1.1 204 No Content\r\n\r\n"[..],
+                &b""[..],
+            ]),
+            body in proptest::collection::vec(proptest::sample::select(vec![b'0', b'\r', b'\n', b'a', b'5']), 0..64),
+            cuts in proptest::collection::vec(0usize..128, 0..8),
+        ) {
+            let mut buf = head.to_vec();
+            buf.extend_from_slice(&body);
+            let mut cuts: Vec<usize> = cuts.into_iter().map(|c| c.min(buf.len())).collect();
+            cuts.push(buf.len());
+            cuts.sort_unstable();
+            let mut p = ResponseProgress::default();
+            let mut last = None;
+            for c in cuts {
+                last = p.update(&buf[..c]);
+                if last == Some(true) {
+                    // 一旦判定读完，读取循环就停止了；一次性判断在同一前缀上也必须是 true。
+                    proptest::prop_assert_eq!(response_complete(&buf[..c]), Some(true));
+                    break;
+                }
+            }
+            if last != Some(true) {
+                proptest::prop_assert_eq!(last, response_complete(&buf));
+            }
+        }
+
+        /// chunked 解码只会删除字节：解码结果绝不会比输入大（不会按设备声明的长度分配内存）。
+        #[test]
+        fn dechunk_never_grows(b in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512)) {
+            proptest::prop_assert!(dechunk(&b).len() <= b.len());
+        }
+
+        #[test]
+        fn dechunk_hostile_sizes(sizes in proptest::collection::vec(proptest::prelude::any::<u64>(), 1..8)) {
+            let mut b = vec![];
+            for s in sizes {
+                b.extend_from_slice(format!("{s:x}\r\nAAAA\r\n").as_bytes());
+            }
+            proptest::prop_assert!(dechunk(&b).len() <= b.len());
+        }
+    }
+
     #[test]
     fn title() {
         assert_eq!(

@@ -24,7 +24,7 @@
 use super::adapter::{Adapter, AdapterError, Fingerprint, Session};
 use super::crypto::tplink_encode_password;
 use super::model::RouterConfig;
-use super::web::Web;
+use super::web::{device_str, session_token_ok, Web};
 use crate::gateway::Brand;
 use crate::http::Tls;
 use serde_json::{json, Value};
@@ -71,20 +71,9 @@ impl Adapter for TpLinkAdapter {
             .post_json("/", serde_json::to_vec(&body).unwrap_or_default())
             .await
             .map_err(|e| AdapterError::Io(e.to_string()))?;
-        let v: Value = serde_json::from_slice(&r.body)
-            .map_err(|_| AdapterError::Protocol("登录响应不是 JSON".into()))?;
-        // error_code 非 0 一般表示口令错误；部分固件不回 error_code，只看有没有 stok。
-        if let Some(code) = v.get("error_code").and_then(|c| c.as_i64()) {
-            if code != 0 {
-                return Err(AdapterError::BadCredentials);
-            }
-        }
-        match v.get("stok").and_then(|t| t.as_str()) {
-            Some(tok) if !tok.is_empty() => Ok(TpLinkSession {
-                stok: tok.to_string(),
-            }),
-            _ => Err(AdapterError::BadCredentials),
-        }
+        Ok(TpLinkSession {
+            stok: parse_login(&r.body)?,
+        })
     }
 
     async fn read_config(&self, addr: IpAddr, session: &TpLinkSession) -> RouterConfig {
@@ -98,18 +87,7 @@ impl Adapter for TpLinkAdapter {
             .post_json(&path, serde_json::to_vec(&fw_req).unwrap_or_default())
             .await
         {
-            if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
-                if let Some(info) = v.get("device_info").and_then(|d| d.get("info")) {
-                    cfg.model = info
-                        .get("device_model")
-                        .and_then(|x| x.as_str())
-                        .map(url_unquote);
-                    cfg.firmware = info
-                        .get("sw_version")
-                        .and_then(|x| x.as_str())
-                        .map(url_unquote);
-                }
-            }
+            apply_device_info(&mut cfg, &r.body);
         }
 
         // WAN DNS
@@ -118,39 +96,90 @@ impl Adapter for TpLinkAdapter {
             .post_json(&path, serde_json::to_vec(&net_req).unwrap_or_default())
             .await
         {
-            if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
-                if let Some(w) = v.get("network").and_then(|n| n.get("wan_status")) {
-                    let mut dns = vec![];
-                    for key in ["pri_dns", "snd_dns"] {
-                        if let Some(ip) = w
-                            .get(key)
-                            .and_then(|x| x.as_str())
-                            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-                        {
-                            if !ip.is_unspecified() {
-                                dns.push(ip);
-                            }
-                        }
-                    }
-                    if !dns.is_empty() {
-                        cfg.wan_dns = Some(dns);
-                    }
-                }
-            }
+            apply_wan_status(&mut cfg, &r.body);
         }
         cfg
     }
 }
 
+/// 解析登录响应，取出 stok。
+pub(crate) fn parse_login(body: &[u8]) -> Result<String, AdapterError> {
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|_| AdapterError::Protocol("登录响应不是 JSON".into()))?;
+    // error_code 非 0 一般表示口令错误；部分固件不回 error_code，只看有没有 stok。
+    if let Some(code) = v.get("error_code").and_then(|c| c.as_i64()) {
+        if code != 0 {
+            return Err(AdapterError::BadCredentials);
+        }
+    }
+    match v.get("stok").and_then(|t| t.as_str()) {
+        Some(tok) if !tok.is_empty() => {
+            // stok 会被拼进之后每个请求的路径。
+            if !session_token_ok(tok) {
+                return Err(AdapterError::Protocol("登录响应中的 stok 格式异常".into()));
+            }
+            Ok(tok.to_string())
+        }
+        _ => Err(AdapterError::BadCredentials),
+    }
+}
+
+/// `device_info.info`：型号与固件版本。
+pub(crate) fn apply_device_info(cfg: &mut RouterConfig, body: &[u8]) {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    if let Some(info) = v.get("device_info").and_then(|d| d.get("info")) {
+        cfg.model = info
+            .get("device_model")
+            .and_then(|x| x.as_str())
+            .and_then(|s| device_str(&url_unquote(s)));
+        cfg.firmware = info
+            .get("sw_version")
+            .and_then(|x| x.as_str())
+            .and_then(|s| device_str(&url_unquote(s)));
+    }
+}
+
+/// `network.wan_status`：WAN DNS。
+pub(crate) fn apply_wan_status(cfg: &mut RouterConfig, body: &[u8]) {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    if let Some(w) = v.get("network").and_then(|n| n.get("wan_status")) {
+        let mut dns = vec![];
+        for key in ["pri_dns", "snd_dns"] {
+            if let Some(ip) = w
+                .get(key)
+                .and_then(|x| x.as_str())
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            {
+                if !ip.is_unspecified() {
+                    dns.push(ip);
+                }
+            }
+        }
+        if !dns.is_empty() {
+            cfg.wan_dns = Some(dns);
+        }
+    }
+}
+
 /// TP-Link 的字符串字段常被 %XX 编码，做一次最简 URL 解码。
-fn url_unquote(s: &str) -> String {
+///
+/// 只按字节处理：输入来自设备，`%` 后面可能紧跟多字节字符，按 `&str` 下标切片会因为
+/// 不在字符边界上而崩溃。
+pub(crate) fn url_unquote(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(n);
+        if b[i] == b'%' && i + 3 <= b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h << 4 | l);
                 i += 3;
                 continue;
             }
@@ -169,6 +198,40 @@ mod tests {
     fn unquote_works() {
         assert_eq!(url_unquote("Archer%20C6"), "Archer C6");
         assert_eq!(url_unquote("TL-WDR5620"), "TL-WDR5620");
+        // 末尾的转义序列也要解码（以前的边界条件差一位）。
+        assert_eq!(url_unquote("Archer%20"), "Archer ");
+    }
+
+    #[test]
+    fn unquote_multibyte_after_percent_does_not_panic() {
+        // 模糊测试发现：'%' 后面紧跟多字节字符时按 &str 下标切片会崩溃。
+        assert_eq!(url_unquote("%中"), "%中");
+        assert_eq!(url_unquote("a%é1"), "a%é1");
+        assert_eq!(url_unquote("%"), "%");
+        assert_eq!(url_unquote("%4"), "%4");
+    }
+
+    #[test]
+    fn hostile_login_responses() {
+        assert_eq!(
+            parse_login(br#"{"error_code":0,"stok":"teststok0001"}"#).unwrap(),
+            "teststok0001"
+        );
+        assert!(matches!(
+            parse_login(br#"{"error_code":-1}"#),
+            Err(AdapterError::BadCredentials)
+        ));
+        assert!(matches!(
+            parse_login(br#"{"error_code":0,"stok":"x/../ds HTTP/1.1\r\nHost: y"}"#),
+            Err(AdapterError::Protocol(_))
+        ));
+        let mut cfg = RouterConfig::default();
+        apply_device_info(
+            &mut cfg,
+            br#"{"device_info":{"info":{"device_model":"Archer%20C6%0a%1b","sw_version":"%E4%B8%AD"}}}"#,
+        );
+        assert_eq!(cfg.model.as_deref(), Some("Archer C6"));
+        assert_eq!(cfg.firmware.as_deref(), Some("中"));
     }
 
     #[test]

@@ -349,7 +349,13 @@ async fn mac_read() -> Result<WifiStatus, String> {
     let out = crate::util::run_cmd("system_profiler", &["SPAirPortDataType", "-json"])
         .await
         .ok_or("无法读取 WiFi 信息")?;
-    let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    parse_system_profiler(&out)
+}
+
+/// 解析 `system_profiler SPAirPortDataType -json` 的输出（SSID 由附近任意 AP 控制）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_system_profiler(out: &str) -> Result<WifiStatus, String> {
+    let v: serde_json::Value = serde_json::from_str(out).map_err(|e| e.to_string())?;
     let ifs = v["SPAirPortDataType"][0]["spairport_airport_interfaces"]
         .as_array()
         .cloned()
@@ -870,6 +876,16 @@ mod tests {
         assert!(b.tkip);
         assert_eq!(parse_ies(&[], true).auth, Auth::Wep);
         assert_eq!(parse_ies(&[], false).auth, Auth::Open);
+    }
+
+    #[test]
+    fn system_profiler_parse() {
+        let j = r#"{"SPAirPortDataType":[{"spairport_airport_interfaces":[{"_name":"en0","spairport_current_network_information":{"_name":"Home\u001b<x>","spairport_security_mode":"spairport_security_mode_wpa2_personal"}}]}]}"#;
+        let s = parse_system_profiler(j).unwrap();
+        assert_eq!(s.auth, Auth::Wpa2);
+        assert!(parse_system_profiler("{}").is_err());
+        assert!(parse_system_profiler(&"[".repeat(100_000)).is_err());
+        assert!(parse_system_profiler(r#"{"SPAirPortDataType":7}"#).is_err());
     }
 
     #[test]
