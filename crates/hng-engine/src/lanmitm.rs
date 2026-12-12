@@ -226,69 +226,84 @@ pub async fn check_dhcp(ctx: &Context) -> Vec<Finding> {
         .what("这项检测需要管理员权限（监听系统的 DHCP 端口）。")
         .risk("无法判断网络里是否有冒充路由器分配地址的设备。以管理员身份运行可检测此项。")
         .evidence(e)],
-        Ok(offers) => {
-            let servers: BTreeSet<Ipv4Addr> = offers
-                .iter()
-                .map(|o| o.server_id.unwrap_or(o.from))
-                .collect();
-            let ev: Vec<String> = offers
-                .iter()
-                .map(|o| {
-                    format!(
-                        "DHCP 服务器 {}（来自 {}）：分配 {}，网关 {:?}，DNS {:?}",
-                        o.server_id.map(|s| s.to_string()).unwrap_or("?".into()),
-                        o.from,
-                        o.offered,
-                        o.router,
-                        o.dns
-                    )
-                })
-                .collect();
-            if servers.len() >= 2 {
-                vec![Finding::new("DHCP-001", Module::Mitm, Severity::Red, "网络中有多个 DHCP 服务器在分配地址")
-                    .strength(Strength::Strong)
-                    .what(format!("检测到 {} 个不同的 DHCP 服务器。正常家庭网络只应有一个（路由器）。", servers.len()))
-                    .risk("多出来的那个可能是被入侵的设备在冒充路由器，把你的流量引到它那里（中间人攻击）；也可能是误接了第二台没关 DHCP 的路由器。")
-                    .fix("找到多出来的服务器对应的设备：如果是第二台路由器，把它改为“AP/桥接模式”或关闭其 DHCP；如果不认识，立即断开它。")
-                    .evidences(ev)]
-            } else if offers.is_empty() {
-                vec![Finding::new(
-                    "DHCP-001",
-                    Module::Mitm,
-                    Severity::Gray,
-                    "未收到 DHCP 服务器的回应",
-                )
-                .what(
-                    "发出了 DHCP 探测，但没有服务器回应（可能使用了固定 IP，或路由器不回应探测）。",
-                )]
-            } else {
-                let o = &offers[0];
-                let gw = ctx.net.gateway_v4;
-                let odd_router =
-                    !o.router.is_empty() && gw.is_some() && !o.router.contains(&gw.unwrap());
-                if odd_router {
-                    vec![Finding::new(
-                        "DHCP-002",
-                        Module::Mitm,
-                        Severity::Yellow,
-                        "DHCP 分配的网关与当前网关不一致",
-                    )
-                    .what("DHCP 服务器告诉新设备的“网关”和你电脑正在用的网关不同。")
-                    .risk("可能是网络配置不一致，也可能有设备在引导新连接的设备走它那里。")
-                    .fix("登录路由器检查 DHCP 设置中的网关和 DNS。")
-                    .evidences(ev)]
-                } else {
-                    vec![Finding::new(
-                        "DHCP-001",
-                        Module::Mitm,
-                        Severity::Green,
-                        "只有一个 DHCP 服务器，未发现冒充者",
-                    )
-                    .evidences(ev)]
-                }
-            }
-        }
+        Ok(offers) => evaluate_offers(&offers, ctx.net.gateway_v4),
     }
+}
+
+/// 根据收到的 OFFER 判断是否有多余/冒充的 DHCP 服务器（纯函数，便于测试）。
+pub fn evaluate_offers(offers: &[Offer], gw: Option<Ipv4Addr>) -> Vec<Finding> {
+    // 服务器身份同时看“报文来源地址”和报文里自称的“服务器标识”（选项 54）：
+    // 冒充者可以在选项 54 里填路由器的地址，只看选项 54 会把两台服务器当成一台。
+    let servers: BTreeSet<Ipv4Addr> = offers
+        .iter()
+        .flat_map(|o| std::iter::once(o.from).chain(o.server_id))
+        .collect();
+    let ev: Vec<String> = offers
+        .iter()
+        .map(|o| {
+            format!(
+                "DHCP 服务器 {}（来自 {}）：分配 {}，网关 {:?}，DNS {:?}",
+                o.server_id.map(|s| s.to_string()).unwrap_or("?".into()),
+                o.from,
+                o.offered,
+                o.router,
+                o.dns
+            )
+        })
+        .collect();
+    if servers.len() >= 2 {
+        return vec![Finding::new("DHCP-001", Module::Mitm, Severity::Red, "网络中有多个 DHCP 服务器在分配地址")
+            .strength(Strength::Strong)
+            .what(format!("检测到 {} 个不同的 DHCP 服务器（或自称的服务器地址与实际来源不一致）。正常家庭网络只应有一个（路由器）。", servers.len()))
+            .risk("多出来的那个可能是被入侵的设备在冒充路由器，把你的流量引到它那里（中间人攻击）；也可能是误接了第二台没关 DHCP 的路由器。")
+            .fix("找到多出来的服务器对应的设备：如果是第二台路由器，把它改为“AP/桥接模式”或关闭其 DHCP；如果不认识，立即断开它。")
+            .evidences(ev)];
+    }
+    let Some(o) = offers.first() else {
+        return vec![Finding::new(
+            "DHCP-001",
+            Module::Mitm,
+            Severity::Gray,
+            "未收到 DHCP 服务器的回应",
+        )
+        .what("发出了 DHCP 探测，但没有服务器回应（可能使用了固定 IP，或路由器不回应探测）。")];
+    };
+    let server = o.server_id.unwrap_or(o.from);
+    let odd_router = !o.router.is_empty() && gw.is_some_and(|g| !o.router.contains(&g));
+    if let Some(g) = gw.filter(|g| *g != server) {
+        // 唯一的 DHCP 服务器不是当前网关：可能是冒充者抢先应答（真路由器没来得及或被压制），
+        // 也可能是旁路由/主路由分离的正常布置。不能当作“未发现冒充者”。
+        return vec![Finding::new(
+            "DHCP-002",
+            Module::Mitm,
+            Severity::Yellow,
+            "分配地址的 DHCP 服务器不是你的路由器",
+        )
+        .strength(Strength::Medium)
+        .what(format!("唯一回应的 DHCP 服务器是 {server}，而你电脑当前的网关是 {g}。"))
+        .risk("家庭网络里通常由路由器（网关）分配地址。别的设备在分配地址，可能是有设备在冒充路由器、引导新连上的设备走它那里；如果你用了旁路由或单独的 DHCP 服务器，则属于正常。")
+        .fix("确认这个地址是不是你自己设置的旁路由/服务器。如果不认识，断开它，并在路由器里确认 DHCP 已开启。")
+        .evidences(ev)];
+    }
+    if odd_router {
+        return vec![Finding::new(
+            "DHCP-002",
+            Module::Mitm,
+            Severity::Yellow,
+            "DHCP 分配的网关与当前网关不一致",
+        )
+        .what("DHCP 服务器告诉新设备的“网关”和你电脑正在用的网关不同。")
+        .risk("可能是网络配置不一致，也可能有设备在引导新连接的设备走它那里。")
+        .fix("登录路由器检查 DHCP 设置中的网关和 DNS。")
+        .evidences(ev)];
+    }
+    vec![Finding::new(
+        "DHCP-001",
+        Module::Mitm,
+        Severity::Green,
+        "只有一个 DHCP 服务器，未发现冒充者",
+    )
+    .evidences(ev)]
 }
 
 #[cfg(test)]
@@ -330,5 +345,49 @@ mod tests {
         assert!(parse_offer(&t, xid, from).is_none());
         // 太短
         assert!(parse_offer(&base[..100], xid, from).is_none());
+    }
+
+    fn offer(from: &str, sid: Option<&str>, router: &str) -> Offer {
+        Offer {
+            from: from.parse().unwrap(),
+            server_id: sid.map(|s| s.parse().unwrap()),
+            offered: "192.168.1.100".parse().unwrap(),
+            router: vec![router.parse().unwrap()],
+            dns: vec![],
+        }
+    }
+
+    #[test]
+    fn dhcp_evaluation() {
+        let gw = Some("192.168.1.1".parse().unwrap());
+        let sev = |o: &[Offer]| {
+            let f = evaluate_offers(o, gw);
+            (f[0].rule_id.clone(), f[0].severity)
+        };
+        // 只有路由器
+        let ok = offer("192.168.1.1", Some("192.168.1.1"), "192.168.1.1");
+        assert_eq!(
+            sev(std::slice::from_ref(&ok)),
+            ("DHCP-001".into(), Severity::Green)
+        );
+        // 唯一的服务器不是网关（冒充者抢答，把网关填成真路由器）→ 不能是绿色
+        let rogue = offer("192.168.1.66", Some("192.168.1.66"), "192.168.1.1");
+        assert_eq!(
+            sev(std::slice::from_ref(&rogue)),
+            ("DHCP-002".into(), Severity::Yellow)
+        );
+        // 冒充者在选项 54 里冒用路由器的地址：来源不同，仍算两台
+        let spoof = offer("192.168.1.66", Some("192.168.1.1"), "192.168.1.66");
+        assert_eq!(
+            sev(&[ok.clone(), spoof.clone()]),
+            ("DHCP-001".into(), Severity::Red)
+        );
+        assert_eq!(sev(&[spoof]), ("DHCP-001".into(), Severity::Red));
+        // 两台不同的服务器
+        assert_eq!(sev(&[ok, rogue]), ("DHCP-001".into(), Severity::Red));
+        // 网关一致但下发的网关不同
+        let odd = offer("192.168.1.1", Some("192.168.1.1"), "192.168.1.2");
+        assert_eq!(sev(&[odd]), ("DHCP-002".into(), Severity::Yellow));
+        assert_eq!(sev(&[]).1, Severity::Gray);
     }
 }
