@@ -27,6 +27,10 @@ BIN="$APP/Contents/MacOS/$EXE_NAME"
 check '[ -x "$BIN" ]' "app executable present: $BIN"
 say "- $(file "$BIN" | sed 's/.*: //')"
 say "- codesign: $(codesign -dv "$APP" 2>&1 | grep -E 'Signature|Authority|flags' | tr '\n' ' ')"
+# 未公证的程序会被 Gatekeeper 拒绝（预期），但签名本身必须完整：只有“链接器签名”、资源未封存的包，
+# 从网上下载后会被报告为“已损坏，无法打开”，右键“打开”也绕不过去。
+V="$(codesign --verify --deep --strict --verbose=2 "$APP" 2>&1)"
+check 'codesign --verify --deep --strict "$APP" >/dev/null 2>&1' "bundle signature is valid (codesign --verify --deep --strict): $(echo "$V" | tr '\n' ' ')"
 say "- Gatekeeper (spctl): $(spctl -a -vv "$APP" 2>&1 | tr '\n' ' ') (rejection expected: not notarized)"
 
 # dmg 可以挂载，里面有 .app 和“应用程序”快捷方式

@@ -32,6 +32,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   TAURI_DIR: apps/desktop/src-tauri
+  PYTHONUTF8: 1          # Windows 上 Python 输出中文不因控制台代码页报错
 
 jobs:
   # ---------------------------------------------------------------- 单元测试
@@ -98,12 +99,6 @@ jobs:
         with:
           tool: tauri-cli
 
-      - name: Install tauri-driver
-        shell: bash
-        run: |
-          cargo tauri --version
-          command -v tauri-driver >/dev/null || cargo install tauri-driver --version "^2" --locked
-
       - name: Build hng.exe (release)
         run: cargo build --release --locked -p hng-cli
 
@@ -114,10 +109,9 @@ jobs:
       - name: Collect build outputs
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist, tools | Out-Null
+          New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/bundle/nsis/*-setup.exe, target/release/bundle/msi/*.msi, target/release/hng.exe dist/
-          Copy-Item (Get-Command tauri-driver).Source tools/
-          $lines = Get-ChildItem dist, tools | ForEach-Object {
+          $lines = Get-ChildItem dist | ForEach-Object {
             "{0,10:N1} MB  {1}  {2}" -f ($_.Length / 1MB), (Get-FileHash $_.FullName -Algorithm SHA256).Hash.Substring(0, 16), $_.Name
           }
           $lines | Out-Host
@@ -130,13 +124,6 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 7
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: smoke-windows-tools-${{ github.sha }}
-          path: tools/*
-          if-no-files-found: error
-          retention-days: 1
 
       - name: Publish smoke report
         if: ${{ always() }}
@@ -162,11 +149,6 @@ jobs:
           name: smoke-windows-installers-${{ github.sha }}
           path: dist
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: smoke-windows-tools-${{ github.sha }}
-          path: tools
-
       - name: Locate build outputs
         id: collect
         shell: pwsh
@@ -176,7 +158,6 @@ jobs:
           "HNG_NSIS=$($nsis.FullName)" >> $env:GITHUB_ENV
           "HNG_MSI=$($msi.FullName)" >> $env:GITHUB_ENV
           "HNG_EXE=$((Resolve-Path dist/hng.exe).Path)" >> $env:GITHUB_ENV
-          "$((Resolve-Path tools).Path)" >> $env:GITHUB_PATH
           if (-not ($nsis -and $msi)) { exit 1 }
 
       - name: CLI smoke (help, refusals, fix --list, wipe, real-network scope refusal)
@@ -216,7 +197,7 @@ jobs:
         shell: pwsh
         run: ./.github/smoke/win-lan-scan.ps1 -Hng $env:HNG_EXE
 
-      - name: WebDriver UI test (tauri-driver + msedgedriver, GUI scan in test LAN)
+      - name: WebDriver UI test (msedgedriver attached to WebView2, GUI scan in test LAN)
         if: ${{ !cancelled() && env.HNG_INSTALLED_EXE != '' }}
         shell: pwsh
         run: |
@@ -234,20 +215,15 @@ jobs:
             $drv = Join-Path $dir 'msedgedriver.exe'
             Summary "- downloaded matching msedgedriver: $(& $drv --version)"
           }
-          New-Item -ItemType Directory -Force -Path 'C:\hng-export' | Out-Null
-          $log = Join-Path $env:RUNNER_TEMP 'evidence/tauri-driver.log'
-          New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
-          $td = Start-Process (Get-Command tauri-driver).Source -ArgumentList @('--native-driver', "`"$drv`"") -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.out" -WindowStyle Hidden
+          New-Item -ItemType Directory -Force -Path 'C:\hng-export', "$env:RUNNER_TEMP/evidence" | Out-Null
           # 只有在引擎的默认网卡确实是隔离测试网卡时，才通过界面做真实体检。
           $extra = @()
           if ($env:HNG_LAN_IFINDEX -and (Get-DefaultSourceV4).ToString() -eq '192.168.77.10') { $extra += '--lan' }
           else { Note "test LAN not active: GUI scan skipped" }
-          python ./.github/smoke/webdriver_smoke.py --exe $env:HNG_INSTALLED_EXE --shots "$env:RUNNER_TEMP/evidence" --export-path "C:\hng-export\report.json" @extra
+          python ./.github/smoke/webdriver_smoke.py --exe $env:HNG_INSTALLED_EXE --msedgedriver $drv --shots "$env:RUNNER_TEMP/evidence" --export-path "C:\hng-export\report.json" @extra
           $rc = $LASTEXITCODE
-          Stop-Process -Id $td.Id -Force -ErrorAction SilentlyContinue
           Get-Process msedgedriver -ErrorAction SilentlyContinue | Stop-Process -Force
           Get-Process | Where-Object { $_.Path -eq $env:HNG_INSTALLED_EXE } | Stop-Process -Force
-          Block "tauri-driver log" ((Get-Content $log -Raw -ErrorAction SilentlyContinue) + (Get-Content "$log.out" -Raw -ErrorAction SilentlyContinue))
           exit $rc
 
       - name: Tear down test LAN

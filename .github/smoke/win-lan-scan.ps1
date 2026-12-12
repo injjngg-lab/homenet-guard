@@ -36,6 +36,30 @@ if ($r.Code -ne 0 -or -not (Test-Path $json)) { Finish }
 Check ((Get-Item (Join-Path $out 'lan.html')).Length -gt 1000) "HTML report written"
 $html = Get-Content (Join-Path $out 'lan.html') -Raw
 Check ($html -match "default-src 'none'") "HTML report carries the strict CSP"
+$rep = Get-Content $json -Raw -Encoding utf8 | ConvertFrom-Json
+Block "report: network + devices (raw)" (($rep.network | ConvertTo-Json -Compress) + "`n" + (($rep.devices | ForEach-Object { "$($_.ip) self=$($_.is_self) gw=$($_.is_gateway) mac=$($_.mac) src=$($_.sources -join ',') ports=$(($_.open_ports | ForEach-Object { "$($_.port)/$($_.service)[$($_.tags -join '|')]" }) -join ',')" }) -join "`n"))
+Block "report: findings (raw)" (($rep.findings | ForEach-Object { "$($_.severity) $($_.rule_id) @$($_.target): $($_.title) | $($_.evidence -join ' ; ')" }) -join "`n") 10000
+# 诊断：从另一个进程直接访问模拟服务（区分“服务不可达”与“引擎没识别”）
+$probe = @'
+import socket, struct, sys
+q = struct.pack("!HHHHHH", 7, 0x100, 1, 0, 0, 0) + b"\x07hngtest\x03com\x00" + struct.pack("!HH", 1, 1)
+for ip in ("192.168.77.1", "192.168.77.20"):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+    try:
+        s.sendto(q, (ip, 53)); d = s.recv(512); print(ip, "dns rcode", d[3] & 15, "answers", struct.unpack("!H", d[6:8])[0])
+    except Exception as e:
+        print(ip, "dns error", repr(e))
+for ip, port in (("192.168.77.20", 23), ("192.168.77.1", 23), ("192.168.77.20", 6379)):
+    try:
+        c = socket.create_connection((ip, port), 3); c.settimeout(2)
+        if port == 6379: c.sendall(b"PING\r\n")
+        print(ip, port, "banner", c.recv(200))
+    except Exception as e:
+        print(ip, port, "error", repr(e))
+'@
+$probeFile = Join-Path $out 'probe.py'
+Set-Content -Path $probeFile -Value $probe -Encoding utf8
+Block "direct probe of mock services (python)" ((python $probeFile 2>&1) -join "`n")
 python "$PSScriptRoot/assert_winlan.py" $json
 Check ($LASTEXITCODE -eq 0) "JSON report assertions (see list above)"
 Check (Test-Path (Join-Path $dd 'state.key')) "encrypted state written to --data-dir"

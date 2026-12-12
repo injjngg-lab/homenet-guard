@@ -84,14 +84,19 @@ Section "test LAN: addresses, gateway, DNS"
 Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -Dhcp Disabled -InterfaceMetric 9000
 Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
 New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.10" -PrefixLength 24 | Out-Null
-New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.1" -PrefixLength 24 -SkipAsSource $true | Out-Null
-New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.20" -PrefixLength 24 -SkipAsSource $true | Out-Null
+# 先加默认路由（此时 .1 还不是本机地址，Windows 会保留下一跳 .1），再把 .1 加到本机。
+# 如果先加地址，Windows 会把“下一跳是本机地址”的路由改写成在链路上（下一跳 0.0.0.0）。
 try {
     New-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -NextHop "$Net.1" -RouteMetric 9000 -PolicyStore ActiveStore | Out-Null
     Pass "high-metric default route via $Net.1 on the test adapter (so Windows reports a gateway)"
 } catch {
     Fail "could not add gateway route: $($_.Exception.Message)"
 }
+New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.1" -PrefixLength 24 -SkipAsSource $true | Out-Null
+New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.20" -PrefixLength 24 -SkipAsSource $true | Out-Null
+$gwNow = (Get-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue).NextHop
+if ($gwNow -ne "$Net.1") { Note "Windows rewrote the test adapter's default route next hop to '$gwNow' (local next hop); gateway-dependent checks will be limited" }
+else { Pass "test adapter default gateway is $Net.1" }
 # 本机 DNS 指向“摄像头”（局域网里的非路由器设备，且会劫持 NXDOMAIN）→ 期望 DNS-001/DNS-002 黄，一键修复计划含 local-dns-auto。
 Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses "$Net.20"
 Start-Sleep 3
@@ -138,6 +143,12 @@ $route = $null
 try {
     $route = New-NetRoute -InterfaceIndex $idx -DestinationPrefix '10.254.254.254/32' -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore
 } catch { Fail "could not add 10.254.254.254/32 host route: $($_.Exception.Message)" }
+# 引擎在测试网之外只会主动连接这几个固定地址（上游光猫的常见管理地址，scope.rs 允许的私有地址）
+# 和 DNS 拦截探针 198.51.100.53（TEST-NET-2）。把它们也指向测试网卡，保证测试流量不会离开本机。
+foreach ($h in '192.168.1.1', '192.168.0.1', '192.168.100.1', '192.168.1.254', '198.51.100.53') {
+    New-NetRoute -InterfaceIndex $idx -DestinationPrefix "$h/32" -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
+}
+Pass "upstream-ONT probe addresses and DNS trap address routed into the test adapter"
 Start-Sleep 1
 $src = Get-DefaultSourceV4
 Check ($src.ToString() -eq "$Net.10") "netdev-style default-interface probe now selects $src (expected $Net.10)"

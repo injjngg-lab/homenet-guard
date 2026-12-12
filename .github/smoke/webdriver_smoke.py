@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""桌面版 WebDriver 冒烟测试（tauri-driver + msedgedriver），只用标准库直接说 W3C WebDriver 协议。
+"""桌面版 WebDriver 冒烟测试（msedgedriver 附加到 WebView2），只用标准库直接说 W3C WebDriver 协议。
 
-    webdriver_smoke.py --exe <已安装的 exe> --shots <目录> [--lan] [--driver http://127.0.0.1:4444]
+    webdriver_smoke.py --exe <已安装的 exe> --msedgedriver <msedgedriver.exe> --shots <目录> [--lan]
+
+tauri-driver 让 msedgedriver 自己启动程序时会因为 Tauri 指定了自己的 WebView2 用户数据目录而找不到
+DevToolsActivePort（session not created）。这里改为：用 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 打开
+WebView2 的远程调试端口（仅测试时），自己启动程序，再让 msedgedriver 通过 debuggerAddress 附加上去。
 
 检查：关键元素渲染；不勾选“这是我自己的网络”时“一键体检”按钮不可用、点击也不会开始体检；
 后端同样拒绝未确认的体检和没有报告时的导出；--lan 时在隔离测试网里通过界面完成一次真实体检。
@@ -51,8 +55,8 @@ class WD:
     def s(self, method, path, body=None, timeout=120):
         return self.req(method, f"/session/{self.sid}{path}", body, timeout)
 
-    def start(self, exe):
-        caps = {"capabilities": {"alwaysMatch": {"browserName": "wry", "tauri:options": {"application": exe}}}}
+    def start(self, debugger):
+        caps = {"capabilities": {"alwaysMatch": {"browserName": "webview2", "ms:edgeOptions": {"debuggerAddress": debugger}}}}
         v = self.req("POST", "/session", caps, timeout=180)
         self.sid = v["sessionId"]
         return v
@@ -97,20 +101,44 @@ def main():
     ap.add_argument("--exe", required=True)
     ap.add_argument("--shots", required=True)
     ap.add_argument("--lan", action="store_true")
-    ap.add_argument("--driver", default="http://127.0.0.1:4444")
+    ap.add_argument("--msedgedriver", required=True)
     ap.add_argument("--export-path", default="")
     a = ap.parse_args()
     os.makedirs(a.shots, exist_ok=True)
 
-    wd = WD(a.driver)
-    for _ in range(60):
+    env = dict(os.environ, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9333")
+    app = subprocess.Popen([a.exe], env=env)
+    drv = subprocess.Popen([a.msedgedriver, "--port=4444"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return run(a, app)
+    finally:
+        for p in (app, drv):
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
+def run(a, app):
+    wd = WD("http://127.0.0.1:4444")
+    for _ in range(30):
         try:
             wd.req("GET", "/status", timeout=5)
             break
         except Exception:
             time.sleep(1)
+    devtools = None
+    for _ in range(30):
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:9333/json/version", timeout=3) as r:
+                devtools = json.loads(r.read().decode())
+                break
+        except Exception:
+            time.sleep(1)
+    check(devtools is not None, f"WebView2 remote debugging endpoint up (test-only): {(devtools or {}).get('Browser')}")
+    check(app.poll() is None, "app process running")
     try:
-        caps = wd.start(a.exe)
+        caps = wd.start("127.0.0.1:9333")
         check(True, f"WebDriver session started: {json.dumps(caps.get('capabilities', {}))[:300]}")
     except Exception as e:
         check(False, f"WebDriver session could not start: {e}")
