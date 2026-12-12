@@ -1,0 +1,59 @@
+# cargo-deny 配置：许可证兼容性（本项目为 AGPL-3.0-only）、来源限制、已知漏洞。
+# 文档：https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# 按发布目标检查依赖（包含各平台专属依赖，例如 Windows 上的 windows-sys）。
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+]
+all-features = false
+
+[advisories]
+# RustSec 漏洞库；漏洞与“已撤回（yanked）”的版本一律报错。
+yanked = "deny"
+unmaintained = "workspace"
+ignore = [
+    # 如需临时忽略某条公告，写明编号与理由，例如：
+    # { id = "RUSTSEC-0000-0000", reason = "不受影响：……" },
+]
+
+[licenses]
+# 与 AGPL-3.0 兼容的宽松/弱著佐权许可证。
+allow = [
+    "AGPL-3.0-only",          # 本项目自身的 crate
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+    "CC0-1.0",
+    "BSL-1.0",
+    "0BSD",
+    "CDLA-Permissive-2.0",    # webpki-roots 的 Mozilla 根证书数据
+]
+confidence-threshold = 0.93
+# 桌面端（Tauri）等后续依赖会用到其中一部分许可证，未用到的不报警。
+unused-allowed-license = "allow"
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+# 只允许 crates.io，不允许 git 依赖或其他 registry。
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

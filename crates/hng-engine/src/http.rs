@@ -314,8 +314,7 @@ pub fn parse_response(buf: &[u8]) -> anyhow::Result<HttpResponse> {
 
 fn dechunk(mut b: &[u8]) -> Vec<u8> {
     let mut out = vec![];
-    loop {
-        let Some(p) = find(b, b"\r\n") else { break };
+    while let Some(p) = find(b, b"\r\n") {
         let size_s = String::from_utf8_lossy(&b[..p]);
         let size =
             usize::from_str_radix(size_s.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);

@@ -1,0 +1,93 @@
+# HomeNet Guard 架构说明
+
+本文面向代码审计者和贡献者，说明代码结构、检测范围边界、权限模型和数据存储方式。
+
+## 总体结构
+
+```
+homenet-guard/
+├── crates/
+│   ├── hng-engine/     检测引擎（库）。所有检测逻辑都在这里，界面层只调用 scan::run
+│   └── hng-cli/        命令行版，二进制名 hng
+├── apps/desktop/       桌面版（Tauri 2，开发中）：src-tauri/ 为 Rust 外壳，ui/ 为静态前端
+├── scripts/            数据生成脚本（如 build_oui.py：把 IEEE OUI 数据转换为内置离线表）
+├── deny.toml           cargo-deny 配置（许可证、依赖来源、漏洞）
+└── .github/workflows/  CI（ci.yml）与发布（release.yml）
+```
+
+命令行版和桌面版共用同一个引擎：`hng_engine::scan::run(options, progress, store_dir) -> Report`。
+
+## 一次体检的流程
+
+`crates/hng-engine/src/scan.rs` 中的 `run`：
+
+1. 检查用户已确认“这是我自己的网络”（`Options::confirmed_own_network`），否则直接拒绝；
+2. 读取本机网络环境（网卡、网段、网关、DNS、ARP 表），据此建立安全边界 `Scope`；
+3. 设备发现 → 端口与服务扫描 → 设备识别；
+4. 上游光猫探测（若网关本身不是光猫）；
+5. 并行运行网络级检测：UPnP、DNS、TLS、HTTP 注入、WiFi、DHCP；
+6. 与本地加密存储中的历史对比（陌生设备、网关 MAC 变化）；
+7. 危险服务判定、评分、排序，生成 `Report`（含“本软件联网记录”与“检测不到的内容”）。
+
+## 模块与源文件
+
+| 模块 | 源文件（`crates/hng-engine/src/`） | 说明 |
+| --- | --- | --- |
+| 总流程 | `scan.rs` | 编排各模块；`OUT_OF_SCOPE` 列出检测不到的内容 |
+| 运行上下文 | `context.rs` | 选项、安全边界、联网记录（netlog）、进度回调 |
+| 安全边界 | `scope.rs` | 只允许主动探测本机所在私有网段，见下文 |
+| 本机网络 | `netinfo.rs` | 网卡、网段、网关、DNS、ARP 邻居表 |
+| 设备发现（模块 1） | `discovery.rs`、`oui.rs`、`identify.rs` | TCP 探测 + ARP、mDNS、SSDP/UPnP、NetBIOS；离线 MAC 厂商表；打分制设备识别 |
+| 路由器与光猫（模块 2） | `gateway.rs`、`upnp.rs` | 品牌型号、上游光猫、管理页 HTTP、TR-069、NAT/CGNAT、IPv6；UPnP IGD / NAT-PMP 只读查询 |
+| 网络暴露面（模块 3） | `portscan.rs`、`exposure.rs` | TCP 全连接扫描与轻量协议探测；危险服务与后门特征判定 |
+| WiFi 安全（模块 4） | `wifi.rs` | Windows wlanapi（信息元素解析）/ Linux nmcli / macOS system_profiler；密码强度（zxcvbn） |
+| 劫持与中间人（模块 5） | `dnscheck.rs`、`dnsmsg.rs`、`tlscheck.rs`、`httpinject.rs`、`lanmitm.rs` | DNS 劫持/拦截/篡改、TLS 证书伪造与额外根证书、HTTP 注入、ARP 欺骗、恶意 DHCP |
+| 结果模型与评分 | `model.rs`、`score.rs` | `Finding`/`Report`；证据分级；“短板优先”评分 |
+| 报告导出 | `report.rs` | 自包含 HTML（严格 CSP，所有设备返回内容均转义）与 JSON |
+| 本地存储 | `store.rs` | ChaCha20-Poly1305 加密的历史状态 |
+| 基础设施 | `http.rs`、`util.rs` | 极简 HTTP/1.1 客户端（连指定 IP、不跟随跳转、限大小与超时）；时间、MAC、子进程、文本清洗 |
+
+命令行入口：`crates/hng-cli/src/main.rs`（`hng scan`、`hng wipe`）。
+
+## 检测范围边界（只检测自己的网络）
+
+“只检测用户自己的网络”在代码层面由 `scope.rs` 强制执行：
+
+- `Scope` 由本机网卡的**私有**网段建立；本机若不在私有网段（例如直接拿到公网地址），引擎拒绝运行主动扫描。
+- 所有主动探测（端口扫描、服务探测、UPnP 查询等）在发包前都要经过 `Scope::check`；不在本机私有网段内的地址一律拒绝，即使调用方传入了别的地址。
+- 唯一的扩展口是 `Scope::allow_extra`，**只接受私有地址**，目前只用于上游光猫探测（`gateway.rs` 中固定的 `192.168.1.1`、`192.168.0.1`、`192.168.100.1`、`192.168.1.254`）。
+- 探测只读取公开的握手信息（欢迎横幅、HTTP 标题、TLS 证书、无需认证服务的握手应答），**不尝试任何密码、不读取设备数据、不修改设置**；UPnP 只调用读取类操作，绝不添加或删除端口映射。
+- 每台设备有并发连接上限，保护低端 IoT 设备。
+
+对外部互联网的访问不属于“扫描”，只限于 README“本软件的联网行为”中列出的固定地址，并全部记入报告中的联网记录（`Context::log_net`）。`--no-internet`（`Options::allow_internet = false`）可关闭 DoH 比对、TLS 站点检测和 HTTP 注入检测。
+
+## 权限模型
+
+- **默认以普通用户权限运行**。设备发现用 TCP 连接触发系统 ARP 解析后读取 ARP 表，端口扫描用 TCP 全连接，都不需要管理员权限，也不需要安装抓包驱动（WinPcap/Npcap 等）。
+- **唯一需要特权的检测是恶意 DHCP 服务器探测**（`lanmitm.rs::check_dhcp`）：它要绑定 UDP 68 端口发送 DHCPDISCOVER 并收集所有 OFFER。普通权限下绑定失败，该项如实标为“未检测”，不影响其余检测。
+- **不监听任何网络端口**：所有套接字都是主动发起的客户端连接，或绑定在临时端口上用于接收自己查询的应答（mDNS/SSDP/DNS/NAT-PMP）；DHCP 探测在需要时临时绑定 UDP 68，结束即关闭。没有任何服务端监听。
+- 读取系统信息时调用的外部程序：`arp`、`nmcli`（Linux）、`system_profiler`（macOS），均以固定参数调用，不经过 shell。
+- `unsafe` 代码：引擎 `#![deny(unsafe_code)]`，命令行 `#![forbid(unsafe_code)]`；唯一例外是 `wifi.rs` 中调用 Windows Native WiFi API 的 FFI 部分（局部 `#[allow(unsafe_code)]`）。
+
+## 本地存储
+
+`store.rs`：
+
+- 位置：系统的本地应用数据目录下的 `HomeNetGuard/`（可用 `--data-dir` 指定）；
+- 内容：每个网络（以网关 MAC 区分）的已知设备清单、上次的网关 MAC、体检次数——用于陌生设备提醒和 ARP 变化检测；
+- 加密：ChaCha20-Poly1305，密钥存于同目录的独立文件 `state.key`，仅当前用户可读（Unix 0600；Windows 依赖用户目录默认 ACL）；后续计划迁移到系统密钥库（Windows DPAPI / macOS 钥匙串）；
+- 清除：`hng wipe` 删除密钥文件与数据，历史数据立即不可恢复；
+- WiFi 密码只在内存中评估强度，使用 `Zeroizing` 在用后清零，从不写入磁盘。
+
+## 不受信任的输入
+
+局域网内的设备可能是恶意的（例如被入侵的摄像头），因此：
+
+- 所有来自设备的数据（横幅、HTTP 响应、UPnP 描述、mDNS 记录等）都限制读取大小和超时，按不可信数据处理；
+- HTML 报告中的设备内容全部经过 HTML 转义，报告带 `default-src 'none'` 的 CSP，不执行任何脚本；
+- TLS 校验同时使用内置 Mozilla 根证书（webpki-roots）和系统根证书，以区分“网络伪造证书”和“本机被装额外根证书”。
+
+## 构建与发布
+
+- CI（`.github/workflows/ci.yml`）：Windows/macOS/Linux 上运行 `cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`；`cargo audit` 与 `cargo deny check`；桌面端存在时额外检查。
+- 发布（`.github/workflows/release.yml`）：`v*` 标签触发，构建四个平台的命令行版与 Windows（NSIS + MSI）/ macOS（DMG）桌面安装包，生成 `SHA256SUMS` 与 GitHub 构建来源证明，创建草稿 Release。目前没有代码签名证书，安装包未签名。
