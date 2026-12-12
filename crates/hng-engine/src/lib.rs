@@ -6,6 +6,9 @@ pub mod discovery;
 pub mod dnscheck;
 pub mod dnsmsg;
 pub mod exposure;
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz_api;
 pub mod fwvuln;
 pub mod gateway;
 pub mod http;

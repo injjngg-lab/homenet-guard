@@ -143,7 +143,7 @@ impl Adapter for TpLinkAdapter {
 }
 
 /// TP-Link 的字符串字段常被 %XX 编码，做一次最简 URL 解码。
-fn url_unquote(s: &str) -> String {
+pub(crate) fn url_unquote(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

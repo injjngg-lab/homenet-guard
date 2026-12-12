@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/hng-engine", "crates/hng-cli", "apps/desktop/src-tauri"]
+# 模糊测试是独立的 nightly 工程（cargo-fuzz），见 docs/FUZZING.md。
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

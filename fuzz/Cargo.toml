@@ -1,0 +1,135 @@
+# 模糊测试（cargo-fuzz / libFuzzer，需要 nightly）。不属于主 workspace，见 docs/FUZZING.md。
+[package]
+name = "hng-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+hng-engine = { path = "../crates/hng-engine" }
+serde_json = "1"
+
+# 独立 workspace：不被根目录的 workspace 收录。
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "http_response"
+path = "fuzz_targets/http_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_answer"
+path = "fuzz_targets/dns_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upnp_xml"
+path = "fuzz_targets/upnp_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nbstat"
+path = "fuzz_targets/nbstat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dhcp_offer"
+path = "fuzz_targets/dhcp_offer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arp_neighbors"
+path = "fuzz_targets/arp_neighbors.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "banner"
+path = "fuzz_targets/banner.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wifi_ies"
+path = "fuzz_targets/wifi_ies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wifi_text"
+path = "fuzz_targets/wifi_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "router_fingerprint"
+path = "fuzz_targets/router_fingerprint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "router_json"
+path = "fuzz_targets/router_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cookie_jar"
+path = "fuzz_targets/cookie_jar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fwvuln"
+path = "fuzz_targets/fwvuln.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_load"
+path = "fuzz_targets/store_load.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "report_html"
+path = "fuzz_targets/report_html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509_cert"
+path = "fuzz_targets/x509_cert.rs"
+test = false
+doc = false
+bench = false
+

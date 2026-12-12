@@ -43,7 +43,7 @@ impl Web {
         )
     }
 
-    fn remember_cookies(&mut self, r: &HttpResponse) {
+    pub(crate) fn remember_cookies(&mut self, r: &HttpResponse) {
         for (k, v) in &r.headers {
             if !k.eq_ignore_ascii_case("set-cookie") {
                 continue;

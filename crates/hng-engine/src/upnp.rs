@@ -41,7 +41,7 @@ struct ControlPoint {
 }
 
 /// 从描述文件中找 WANIPConnection / WANPPPConnection 的 controlURL。
-fn find_control(desc: &str, base: &url::Url) -> Vec<(String, String)> {
+pub(crate) fn find_control(desc: &str, base: &url::Url) -> Vec<(String, String)> {
     let re = regex::Regex::new(r"(?s)<(?:\w+:)?service>(.*?)</(?:\w+:)?service>").unwrap();
     let mut out = vec![];
     for c in re.captures_iter(desc) {

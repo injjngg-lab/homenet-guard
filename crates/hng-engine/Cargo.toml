@@ -38,3 +38,7 @@ zxcvbn = "3.1.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_WiFi", "Win32_NetworkManagement_Ndis"] }
+
+# cargo-fuzz 编译时会设置 `--cfg fuzzing`，用来打开仅供模糊测试使用的 `fuzz_api` 模块。
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

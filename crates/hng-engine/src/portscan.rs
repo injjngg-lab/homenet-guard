@@ -256,7 +256,7 @@ async fn read_banner(addr: SocketAddr, wait: Duration) -> Option<Vec<u8>> {
 }
 
 /// 对 telnet IAC 协商一律回复拒绝（DO→WONT，WILL→DONT）。
-fn telnet_refuse(b: &[u8]) -> Vec<u8> {
+pub(crate) fn telnet_refuse(b: &[u8]) -> Vec<u8> {
     let mut out = vec![];
     let mut i = 0;
     while i + 2 < b.len() {
@@ -305,7 +305,7 @@ pub fn strip_telnet(b: &[u8]) -> Vec<u8> {
     out
 }
 
-fn classify_banner(op: &mut OpenPort, clean: &str, raw: &[u8]) {
+pub(crate) fn classify_banner(op: &mut OpenPort, clean: &str, raw: &[u8]) {
     let l = clean.to_lowercase();
     if l.starts_with("ssh-") {
         op.service = "ssh".into();
