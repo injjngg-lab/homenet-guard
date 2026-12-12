@@ -263,6 +263,12 @@ pub async fn run(
             ip_key(d.ip),
         )
     });
+    // 分步修复教程：按规则 + 网关品牌 + 设备类型 + 本机系统挑选（保留原有的简短 fix）。
+    crate::remedy::guides::attach(
+        &mut findings,
+        &all_devices,
+        crate::remedy::guides::HostOs::current(),
+    );
     ctx.progress("完成", 100);
     Ok(Report {
         tool_version: env!("CARGO_PKG_VERSION").to_string(),

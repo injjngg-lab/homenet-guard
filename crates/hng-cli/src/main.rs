@@ -56,6 +56,9 @@ enum Cmd {
         /// 只输出 JSON 到标准输出
         #[arg(long)]
         json_stdout: bool,
+        /// 对紧急/重要项目额外打印分步修复教程
+        #[arg(long)]
+        guides: bool,
     },
     /// 彻底删除本软件在本机保存的所有数据
     Wipe {
@@ -87,6 +90,7 @@ async fn main() -> anyhow::Result<()> {
             json,
             data_dir,
             json_stdout,
+            guides,
         } => {
             let mut confirmed = yes_this_is_my_network;
             if !confirmed {
@@ -178,7 +182,26 @@ async fn main() -> anyhow::Result<()> {
                     if !f.fix.is_empty() {
                         println!("    怎么修：{}", f.fix);
                     }
+                    if let Some(g) = f.guide.as_ref().filter(|_| guides) {
+                        println!("    分步教程：{}（适用：{}）", g.title, g.applies_to);
+                        for (i, st) in g.steps.iter().enumerate() {
+                            println!("      {}. {}", i + 1, st.text);
+                            if let Some(n) = &st.note {
+                                println!("         注意：{n}");
+                            }
+                        }
+                        if !g.verified {
+                            println!("      （{}）", g.source_note);
+                        }
+                    }
                 }
+            }
+            if !guides
+                && report.findings.iter().any(|f| {
+                    f.guide.is_some() && matches!(f.severity, Severity::Red | Severity::Yellow)
+                })
+            {
+                println!("\n提示：加上 --guides 可查看每个问题的分步修复教程。");
             }
             if let Some(p) = html {
                 println!("\nHTML 报告已保存：{}", p.display());

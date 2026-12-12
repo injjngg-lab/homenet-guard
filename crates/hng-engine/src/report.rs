@@ -144,6 +144,11 @@ pub fn to_html(r: &Report) -> String {
         }
         if !f.fix.is_empty() {
             h.push_str(&format!("<p><b>怎么修：</b>{}</p>", esc(&f.fix)));
+        } else if f.guide.is_some() {
+            h.push_str("<p><b>怎么修：</b></p>");
+        }
+        if let Some(g) = &f.guide {
+            h.push_str(&guide_html(g));
         }
         if !f.evidence.is_empty() {
             h.push_str(&format!(
@@ -230,6 +235,32 @@ pub fn to_html(r: &Report) -> String {
     h
 }
 
+/// 分步教程：有序列表，全部文字经过转义。
+fn guide_html(g: &crate::remedy::guides::Guide) -> String {
+    let mut h = format!(
+        "<div class=guide><p class=gt><b>分步教程：{}</b><span class=ga>适用：{}</span></p><ol>",
+        esc(&g.title),
+        esc(&g.applies_to)
+    );
+    for st in &g.steps {
+        h.push_str(&format!("<li>{}", esc(&st.text)));
+        if let Some(n) = &st.note {
+            h.push_str(&format!("<br><small>{}</small>", esc(n)));
+        }
+        h.push_str("</li>");
+    }
+    h.push_str(&format!(
+        "</ol><p class=gs>{}{}</p></div>",
+        if g.verified {
+            ""
+        } else {
+            "未经官方文档逐条核实。"
+        },
+        esc(&g.source_note)
+    ));
+    h
+}
+
 const CSS: &str = r#"
 body{font-family:-apple-system,"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;background:#f5f6f8;color:#1f2329;margin:0}
 main{max-width:960px;margin:0 auto;padding:24px}
@@ -251,6 +282,8 @@ td em{font-style:normal;color:#3370ff;font-size:12px}
 .badge{color:#fff;font-size:12px;border-radius:4px;padding:1px 6px;flex-shrink:0}
 .mod{margin-left:auto;color:#8f959e;font-size:12px;flex-shrink:0}
 details{font-size:12px;color:#4e5969;margin-top:6px}details li{word-break:break-all;margin:2px 0}
+.guide{background:#f7f9fa;border-radius:6px;padding:8px 12px;margin:6px 0}.guide .gt{margin:0 0 4px}.ga{display:block;color:#646a73;font-size:12px}
+.guide ol{margin:4px 0;padding-left:22px;font-size:14px;line-height:1.6}.guide li{margin:3px 0}.guide small{color:#646a73}.gs{color:#8f959e;font-size:12px!important;margin:4px 0 0!important}
 .oos li{font-size:14px;margin:4px 0}
 footer{color:#8f959e;font-size:12px;text-align:center;margin:30px 0}
 @media print{body{background:#fff}details{display:block}details>summary{display:none}.f,header,table{break-inside:avoid}}
@@ -259,6 +292,34 @@ footer{color:#8f959e;font-size:12px;text-align:center;margin:30px 0}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn guide_text_is_escaped() {
+        use crate::remedy::guides::{Guide, GuideStep};
+        let g = Guide {
+            title: "<b>t</b>".into(),
+            steps: vec![
+                GuideStep {
+                    text: "<script>alert(1)</script>".into(),
+                    note: Some("a&b".into()),
+                },
+                GuideStep {
+                    text: "第二步".into(),
+                    note: None,
+                },
+            ],
+            applies_to: "\"x\"".into(),
+            source_note: "'s'".into(),
+            verified: false,
+        };
+        let h = guide_html(&g);
+        assert!(!h.contains("<script>"));
+        assert!(!h.contains("<b>t</b>"));
+        assert!(h.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(h.contains("a&amp;b") && h.contains("&quot;x&quot;") && h.contains("&#39;s&#39;"));
+        assert_eq!(h.matches("<li>").count(), 2);
+        assert!(h.contains("<ol>"));
+    }
+
     #[test]
     fn escaping() {
         assert_eq!(

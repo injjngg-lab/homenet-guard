@@ -193,6 +193,14 @@ progress::-moz-progress-bar { background: var(--brand); border-radius: 6px; }
 .finding-sec { margin-top: 8px; }
 .finding-sec h4 { margin: 0; font-size: 12px; color: var(--muted); font-weight: 600; }
 .finding-sec p { margin: 2px 0 0; white-space: pre-wrap; word-break: break-word; }
+/* 分步教程 */
+.guide { margin-top: 6px; background: #f7f9fa; border-radius: 6px; padding: 6px 10px; }
+.guide summary { cursor: pointer; color: var(--brand); font-weight: 600; }
+.guide-applies { margin: 6px 0 2px; }
+.guide-steps { margin: 4px 0; padding-left: 22px; line-height: 1.6; }
+.guide-steps li { margin: 4px 0; }
+.guide-note { margin-top: 2px; }
+.guide-source { margin: 6px 0 0; }
 .tech { margin-top: 8px; font-size: 12px; }
 .tech summary { cursor: pointer; color: var(--muted); }
 .tech-meta { margin: 6px 0; color: var(--muted); }

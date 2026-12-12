@@ -41,7 +41,7 @@ assert.strictEqual(H.formatBytes(2048), '2.0 KB');
 assert.strictEqual(H.formatTime('2026-12-12T10:01:00+08:00'), '2026-12-12 10:01:00');
 
 // DOM 构建：恶意内容只能以文本出现
-const tags = new Set(['article', 'div', 'span', 'h3', 'h4', 'p', 'details', 'summary', 'ul', 'li', 'tr', 'td']);
+const tags = new Set(['article', 'div', 'span', 'h3', 'h4', 'p', 'details', 'summary', 'ul', 'ol', 'li', 'tr', 'td']);
 for (const f of report.findings) {
   const card = H.findingCard(doc, f);
   for (const n of card.all()) assert.ok(tags.has(n.tag), 'unexpected element ' + n.tag);
@@ -53,6 +53,26 @@ assert.ok(red.textContent.includes('有什么风险'));
 assert.ok(red.textContent.includes('怎么修'));
 assert.ok(red.textContent.includes("<script>alert('pwn')</script>"), '证据原样作为文本显示');
 assert.ok(red.textContent.includes('EXP-TELNET'));
+// 分步教程：可折叠 details.guide，编号步骤为 ol > li，内容只以文本出现
+const guide = red.all().find((n) => n.tag === 'details' && n.className === 'guide');
+assert.ok(guide, '红色项有「分步教程」折叠块');
+assert.ok(guide.children[0].tag === 'summary' && guide.textContent.includes('分步教程：关闭摄像头的 telnet'));
+const ol = guide.all().find((n) => n.tag === 'ol');
+assert.ok(ol, '步骤用有序列表');
+assert.strictEqual(ol.children.length, 3);
+assert.ok(ol.children.every((li) => li.tag === 'li'));
+assert.ok(guide.textContent.includes('<img src=x onerror=alert(2)>'), '步骤文字原样作为文本显示');
+assert.ok(!guide.all().some((n) => n.tag === 'img'));
+assert.ok(guide.textContent.includes('注意：升级时不要断电。'));
+assert.ok(guide.textContent.includes('适用：网络摄像头（通用）'));
+assert.ok(guide.textContent.includes('未经官方文档逐条核实'));
+assert.ok(!H.findingCard(doc, report.findings[1]).all().some((n) => n.className === 'guide'), '没有教程时不显示');
+// 只有教程、没有 fix 文本时也显示“怎么修”
+const onlyGuide = H.findingCard(doc, Object.assign({}, report.findings[0], { fix: '' }));
+assert.ok(onlyGuide.textContent.includes('怎么修'));
+// 结构异常的 guide 被忽略，不抛错
+assert.ok(!H.findingCard(doc, Object.assign({}, report.findings[0], { guide: { steps: 'x' } })).all().some((n) => n.className === 'guide'));
+
 const gray = H.findingCard(doc, report.findings[2]);
 assert.ok(!gray.textContent.includes('怎么修'), '空字段不显示');
 
