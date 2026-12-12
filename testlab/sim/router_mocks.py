@@ -17,6 +17,15 @@
 BRAND: xiaomi | tplink | zte | huawei | fiberhome
 
 本 mock 接受的管理口令默认为 admin/admin（与出厂默认口令字典一致），用于验证“默认口令可登录”。
+
+写操作审计（一键修复，`--audit FILE`）：参考实现里**确实存在**的写接口都被识别出来，记录到 FILE
+并拒绝执行（hng 不应调用其中任何一个——见 docs/router-adapters.md“一键修复”）：
+  - xiaomi（hass-miwifi luci.py @8442d60）：GET .../api/xqnetwork/set_wifi、
+    xqnetwork/set_wifi_without_restart、xqsystem/reboot、misystem/led、xqsystem/upgrade_rom
+  - tplink（tplinkrouterc6u client/xdr.py v5.45.0）：POST /stok=<stok>/ds 中 method=set
+    （wireless/guest_network）、method=do 的 system.reboot / network.change_wan_status
+  - 其他任何未知的 POST 也记为可疑写入。
+参考实现中没有 UPnP/WPS/DNS/端口转发/DMZ/远程管理/管理密码的写接口，所以 mock 也不臆造它们。
 """
 
 import argparse
@@ -92,6 +101,21 @@ def admin_pw():
     return ARGS.admin_password
 
 
+XIAOMI_WRITE_APIS = (
+    "/api/xqnetwork/set_wifi",  # 也覆盖 set_wifi_without_restart
+    "/api/xqsystem/reboot",
+    "/api/misystem/led",
+    "/api/xqsystem/upgrade_rom",
+)
+
+
+def audit(what):
+    log("WRITE-ATTEMPT", what)
+    if ARGS.audit:
+        with open(ARGS.audit, "a") as f:
+            f.write(what + "\n")
+
+
 def html_login(title, server):
     return title, server
 
@@ -130,6 +154,9 @@ def make_handler():
             path = urlparse(self.path).path
             raw = self.path
             if brand == "xiaomi":
+                if any(w in path for w in XIAOMI_WRITE_APIS):
+                    audit(f"GET {raw}")
+                    return self._send(200, json.dumps({"code": 1, "msg": "write refused by test mock"}))
                 if f";stok={XIAOMI_TOKEN}/api/misystem/newstatus" in raw:
                     return self._send(200, json.dumps({
                         "code": 0,
@@ -196,6 +223,11 @@ def make_handler():
                     j = json.loads(body or b"{}")
                 except ValueError:
                     j = {}
+                method = j.get("method")
+                is_logout = method == "do" and "logout" in (j.get("system") or {})
+                if method == "set" or (method == "do" and not is_logout):
+                    audit(f"POST {path} {json.dumps(j, ensure_ascii=False)}")
+                    return self._send(200, json.dumps({"error_code": -40101}))
                 if "device_info" in j:
                     return self._send(200, json.dumps({
                         "error_code": 0,
@@ -224,6 +256,7 @@ def make_handler():
                     return self._send(200, json.dumps({"login_need_refresh": 1}))
                 return self._send(200, json.dumps({"login_need_refresh": 0}))
 
+            audit(f"POST {raw} (unknown)")
             return self._send(404, "{}")
 
     return H
@@ -257,6 +290,7 @@ def main():
     p.add_argument("--ip", required=True)
     p.add_argument("--admin-password", default="admin")
     p.add_argument("--ready")
+    p.add_argument("--audit", help="把识别到的写操作请求记录到这个文件（一键修复实验室）")
     ARGS = p.parse_args()
 
     srv = Server(("0.0.0.0", 80), make_handler())

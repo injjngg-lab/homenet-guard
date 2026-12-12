@@ -10,6 +10,13 @@
 //!     （info[].ssid/encryption）。字段名取自 hass-miwifi 的解析代码。
 //!
 //! 未在真机上验证（verified_on_real_device = false）。只读，不改任何设置。
+//!
+//! 一键修复（写操作）：参考实现中的写接口只有 `xqnetwork/set_wifi`、
+//! `xqnetwork/set_wifi_without_restart`、`xqsystem/reboot`、`misystem/led`、
+//! `xqsystem/upgrade_rom`（hass-miwifi luci.py @8442d60；main 分支 2026-12 复核相同），
+//! pymiwifi api.py v0.0.2 只有读取接口。UPnP、WPS、WAN DNS、端口转发、DMZ、远程管理、
+//! 管理密码均**没有**写接口，因此本适配器不覆盖任何 `Adapter` 写方法（`supports_write`
+//! 恒为 false），界面回退到手动教程。
 
 use super::adapter::{Adapter, AdapterError, Fingerprint, Session};
 use super::crypto::{miwifi_nonce, miwifi_password_hash};

@@ -82,6 +82,9 @@ pub struct Finding {
     pub evidence: Vec<String>,
     /// 相关设备 IP（可选）。
     pub target: Option<IpAddr>,
+    /// 可一键修复时附带的修复项（见 `remedy`）；没有则为 `None`，界面回退到手动教程。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_action: Option<crate::remedy::actions::FixAction>,
 }
 
 impl Finding {
@@ -106,6 +109,7 @@ impl Finding {
             fix: String::new(),
             evidence: Vec::new(),
             target: None,
+            fix_action: None,
         }
     }
     pub fn what(mut self, s: impl Into<String>) -> Self {

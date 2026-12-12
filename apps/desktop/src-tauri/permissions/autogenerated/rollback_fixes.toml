@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rollback-fixes"
+description = "Enables the rollback_fixes command without any pre-configured scope."
+commands.allow = ["rollback_fixes"]
+
+[[permission]]
+identifier = "deny-rollback-fixes"
+description = "Denies the rollback_fixes command without any pre-configured scope."
+commands.deny = ["rollback_fixes"]

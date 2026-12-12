@@ -16,6 +16,7 @@ pub mod model;
 pub mod netinfo;
 pub mod oui;
 pub mod portscan;
+pub mod remedy;
 pub mod report;
 pub mod router;
 pub mod scan;

@@ -3,11 +3,15 @@
 //! 安全约定：
 //! - WiFi 密码一进入后端就包进 `Zeroizing`，从不记录日志、从不写盘，用完即清零；
 //! - 报告文件由 Rust 写入，前端只能通过系统“另存为”对话框选择位置；
-//! - 本程序不监听任何网络端口（页面通过 Tauri 自定义协议加载，不启动本地服务器）。
+//! - 本程序不监听任何网络端口（页面通过 Tauri 自定义协议加载，不启动本地服务器）；
+//! - 一键修复：路由器管理密码同样立即 `Zeroizing`；只修复用户逐项确认的项，引擎会再次校验。
 #![forbid(unsafe_code)]
 
 use hng_engine::context::{Options, ProgressFn};
 use hng_engine::model::Report;
+use hng_engine::remedy::{
+    ApplyResult, Confirmations, FixAction, FixInputs, FixOptions, RollbackResult,
+};
 use hng_engine::store::Store;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,10 +20,11 @@ use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
 
-/// 应用状态：同一时间只允许一次体检；保留最近一次报告用于导出。
+/// 应用状态：同一时间只允许一次体检或一次修复；保留最近一次报告用于导出和一键修复。
 #[derive(Default)]
 pub struct AppState {
     scanning: Arc<AtomicBool>,
+    fixing: Arc<AtomicBool>,
     last_report: Mutex<Option<Report>>,
 }
 
@@ -118,6 +123,135 @@ async fn start_scan(
     Ok(report)
 }
 
+/// 把可选的路由器凭据包装起来：口令一进入后端就放进 `Zeroizing`。
+fn router_creds(
+    user: Option<String>,
+    password: Option<String>,
+) -> Option<hng_engine::context::RouterCredentials> {
+    let password: Option<Zeroizing<String>> =
+        password.map(Zeroizing::new).filter(|p| !p.is_empty());
+    password.map(|password| hng_engine::context::RouterCredentials {
+        username: user
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "admin".into()),
+        password,
+    })
+}
+
+fn fix_progress(app: &AppHandle) -> ProgressFn {
+    let emitter = app.clone();
+    Arc::new(move |stage: &str, pct: u8| {
+        let _ = emitter.emit(
+            "fix-progress",
+            ProgressPayload {
+                stage: stage.to_string(),
+                pct: pct.min(100),
+            },
+        );
+    })
+}
+
+/// 一键修复：由最近一次报告推导修复计划（含不支持的项及原因）。
+#[tauri::command]
+fn plan_fixes(state: State<'_, AppState>) -> Result<Vec<FixAction>, String> {
+    let last = state
+        .last_report
+        .lock()
+        .map_err(|_| "内部状态错误".to_string())?;
+    let r = last.as_ref().ok_or("还没有体检报告，请先完成一次体检。")?;
+    Ok(hng_engine::remedy::plan(r))
+}
+
+/// 一键修复：只修复用户在确认对话框里逐项勾选的项（`ids` 与 `confirmed_ids` 必须一致），
+/// 未在真机验证的项还需要 `unverified_acknowledged`。引擎会再次校验这些条件。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn apply_fixes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    confirmed_ids: Vec<String>,
+    unverified_acknowledged: bool,
+    allow_internet: bool,
+    router_user: Option<String>,
+    router_password: Option<String>,
+) -> Result<ApplyResult, String> {
+    let router_credentials = router_creds(router_user, router_password);
+    if state.scanning.load(Ordering::SeqCst) {
+        return Err("体检进行中，请等体检结束后再修复。".into());
+    }
+    if state
+        .fixing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有一次修复正在进行，请等待完成。".into());
+    }
+    let _guard = ScanGuard(state.fixing.clone());
+    let report = {
+        let last = state
+            .last_report
+            .lock()
+            .map_err(|_| "内部状态错误".to_string())?;
+        last.clone().ok_or("还没有体检报告，请先完成一次体检。")?
+    };
+    let conf = Confirmations {
+        confirmed_ids,
+        unverified_acknowledged,
+    };
+    let opts = FixOptions {
+        allow_internet,
+        store_dir: None,
+    };
+    let inputs = FixInputs {
+        router_credentials,
+        new_admin_password: None,
+    };
+    let progress = fix_progress(&app);
+    let handle = tauri::async_runtime::spawn(async move {
+        hng_engine::remedy::apply(&report, &ids, inputs, &conf, &opts, Some(progress)).await
+    });
+    match handle.await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("修复过程中出现内部错误。已修改的项可在“设置”中用备份回滚。".into()),
+    }
+}
+
+/// 撤销修复：从加密备份一键回滚。
+#[tauri::command]
+async fn rollback_fixes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    backup_id: String,
+    allow_internet: bool,
+    router_user: Option<String>,
+    router_password: Option<String>,
+) -> Result<RollbackResult, String> {
+    let creds = router_creds(router_user, router_password);
+    if state
+        .fixing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有一次修复正在进行，请等待完成。".into());
+    }
+    let _guard = ScanGuard(state.fixing.clone());
+    let opts = FixOptions {
+        allow_internet,
+        store_dir: None,
+    };
+    let progress = fix_progress(&app);
+    let handle = tauri::async_runtime::spawn(async move {
+        hng_engine::remedy::rollback(&backup_id, creds, &opts, Some(progress)).await
+    });
+    match handle.await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("撤销过程中出现内部错误，请重试。".into()),
+    }
+}
+
 /// 导出最近一次报告。弹出系统“另存为”对话框，由 Rust 写文件。
 /// 返回保存路径；用户取消时返回 `None`。
 #[tauri::command]
@@ -173,8 +307,8 @@ async fn export_report(
 /// 清除本机数据：删除引擎保存的加密设备清单（先删密钥），并丢弃内存中的报告。
 #[tauri::command]
 fn wipe_data(state: State<'_, AppState>) -> Result<(), String> {
-    if state.scanning.load(Ordering::SeqCst) {
-        return Err("体检进行中，请等体检结束后再清除数据。".into());
+    if state.scanning.load(Ordering::SeqCst) || state.fixing.load(Ordering::SeqCst) {
+        return Err("体检或修复进行中，请等结束后再清除数据。".into());
     }
     let store = Store::open(Store::default_dir()).map_err(|e| format!("清除失败：{e}"))?;
     store.wipe().map_err(|e| format!("清除失败：{e}"))?;
@@ -192,7 +326,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             start_scan,
             export_report,
-            wipe_data
+            wipe_data,
+            plan_fixes,
+            apply_fixes,
+            rollback_fixes
         ])
         .run(tauri::generate_context!())
         .expect("启动 HomeNet Guard 失败");
