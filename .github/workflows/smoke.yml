@@ -1,0 +1,277 @@
+# HomeNet Guard 真机冒烟测试（GitHub 托管的 Windows / macOS runner）。
+#
+# 在交给用户之前，证明安装包和程序真的能用：
+# - Windows：构建 NSIS + MSI 安装包与 hng.exe → 静默安装/卸载（分别测试）→ 命令行冒烟 →
+#   桌面版启动 + 截图 → 用 KM-TEST 环回网卡搭一个与外界隔离的测试局域网，在里面跑真实体检、
+#   本机 DNS 一键修复（只作用于测试网卡）+ 回滚 → WebDriver 驱动界面。
+# - macOS：构建 .app/.dmg 与 hng → 命令行冒烟 → 挂载 dmg → 启动程序 + 截图。
+# - 两个平台都跑 cargo test --workspace（ci.yml 只在 main / PR 上跑）。
+#
+# 安全：绝不主动扫描 GitHub/Azure 的基础设施。只有在预先判断“引擎的安全边界一定会拒绝”
+# （runner 网段不是私有网段或大于 /22）时，才在真实网络上运行一次确认过的体检，并期望被拒绝；
+# 真正的扫描只发生在本机环回网卡上的 192.168.77.0/24。
+#
+# 结果写在每个步骤的摘要（Step Summary）和注解里；截图、报告、安装包作为构建产物上传。
+# 第三方 Action 均固定到提交 SHA（与 ci.yml / release.yml 相同的版本）。
+name: Smoke
+
+on:
+  push:
+    branches: ["test/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  TAURI_DIR: apps/desktop/src-tauri
+
+jobs:
+  # ---------------------------------------------------------------- 单元测试
+  test:
+    name: cargo test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: smoke-test
+      - name: cargo test --workspace
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked 2>&1 | tee test.log
+          {
+            echo "### cargo test --workspace ($RUNNER_OS)"
+            echo '```'
+            grep -E '^test result:|Running ' test.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: desktop UI render test (node)
+        run: node apps/desktop/tests/render.test.js
+
+  # ---------------------------------------------------------------- Windows
+  windows:
+    name: Windows installers + app smoke
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: smoke-windows
+          workspaces: |
+            . -> target
+
+      - name: Install tauri-cli and tauri-driver
+        shell: bash
+        run: |
+          if ! cargo tauri --version 2>/dev/null | grep -q '^tauri-cli 2\.'; then
+            cargo install tauri-cli --version "^2" --locked
+          fi
+          if ! command -v tauri-driver >/dev/null; then
+            cargo install tauri-driver --version "^2" --locked
+          fi
+          cargo tauri --version
+
+      - name: Build hng.exe (release)
+        run: cargo build --release --locked -p hng-cli
+
+      - name: Build desktop installers (nsis + msi, unsigned)
+        id: build
+        working-directory: ${{ env.TAURI_DIR }}
+        run: cargo tauri build --ci --bundles nsis,msi
+
+      - name: Collect build outputs
+        id: collect
+        shell: pwsh
+        run: |
+          $nsis = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          $msi = Get-ChildItem target/release/bundle/msi/*.msi | Select-Object -First 1
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $nsis, $msi, target/release/hng.exe dist/
+          "HNG_NSIS=$($nsis.FullName)" >> $env:GITHUB_ENV
+          "HNG_MSI=$($msi.FullName)" >> $env:GITHUB_ENV
+          "### Windows build outputs" >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          Get-ChildItem dist | ForEach-Object {
+            "{0,10:N1} MB  {1}  {2}" -f ($_.Length / 1MB), (Get-FileHash $_.FullName -Algorithm SHA256).Hash.Substring(0, 16), $_.Name
+          } | Tee-Object -Variable lines | Out-Host
+          $lines >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-windows-installers-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: CLI smoke (help, refusals, fix --list, wipe, real-network scope refusal)
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/cli-smoke.ps1 -Hng target/release/hng.exe -RealNetScan
+
+      - name: NSIS silent install / verify / uninstall
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/win-install.ps1 -Kind nsis -Installer $env:HNG_NSIS
+
+      - name: MSI silent install / verify / uninstall
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/win-install.ps1 -Kind msi -Installer $env:HNG_MSI
+
+      - name: Install NSIS build for GUI tests
+        id: guiinstall
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/win-install.ps1 -Kind nsis -Installer $env:HNG_NSIS -KeepInstalled
+
+      - name: GUI smoke (launch installed app, stay alive 15 s, screenshot)
+        if: ${{ !cancelled() && steps.guiinstall.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/win-gui.ps1 -Exe $env:HNG_INSTALLED_EXE -Shot "$env:RUNNER_TEMP/shots/app-launch.png"
+
+      - name: Isolated test LAN (KM-TEST loopback, 192.168.77.0/24)
+        id: lan
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/win-lan-setup.ps1
+
+      - name: Real scan + DNS one-click fix/rollback + wipe in the test LAN
+        if: ${{ !cancelled() && steps.lan.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/win-lan-scan.ps1 -Hng target/release/hng.exe
+
+      - name: WebDriver UI test (tauri-driver + msedgedriver, GUI scan in test LAN)
+        if: ${{ !cancelled() && steps.guiinstall.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          . ./.github/smoke/lib.ps1
+          Section "WebDriver setup"
+          $wv = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}').pv
+          $drv = Join-Path $env:EDGEWEBDRIVER 'msedgedriver.exe'
+          $dv = if (Test-Path $drv) { (& $drv --version) } else { 'missing' }
+          Summary "- WebView2 runtime $wv; preinstalled msedgedriver: $dv"
+          if (-not ($dv -match [regex]::Escape(($wv -split '\.')[0] + '.'))) {
+            $zip = Join-Path $env:RUNNER_TEMP 'edgedriver.zip'
+            $dir = Join-Path $env:RUNNER_TEMP 'edgedriver'
+            Invoke-WebRequest "https://msedgedriver.microsoft.com/$wv/edgedriver_win64.zip" -OutFile $zip
+            Expand-Archive $zip -DestinationPath $dir -Force
+            $drv = Join-Path $dir 'msedgedriver.exe'
+            Summary "- downloaded matching msedgedriver: $(& $drv --version)"
+          }
+          New-Item -ItemType Directory -Force -Path 'C:\hng-export' | Out-Null
+          $log = Join-Path $env:RUNNER_TEMP 'tauri-driver.log'
+          $td = Start-Process tauri-driver -ArgumentList @('--native-driver', "`"$drv`"") -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.out" -WindowStyle Hidden
+          # 只有在引擎的默认网卡确实是隔离测试网卡时，才通过界面做真实体检。
+          $extra = @()
+          if ($env:HNG_LAN_IFINDEX -and (Get-DefaultSourceV4).ToString() -eq '192.168.77.10') { $extra += '--lan' }
+          else { Note "test LAN not active: GUI scan skipped" }
+          python ./.github/smoke/webdriver_smoke.py --exe $env:HNG_INSTALLED_EXE --shots "$env:RUNNER_TEMP/shots" --export-path "C:\hng-export\report.json" @extra
+          $rc = $LASTEXITCODE
+          Stop-Process -Id $td.Id -Force -ErrorAction SilentlyContinue
+          Get-Process msedgedriver -ErrorAction SilentlyContinue | Stop-Process -Force
+          Get-Process | Where-Object { $_.Path -eq $env:HNG_INSTALLED_EXE } | Stop-Process -Force
+          Block "tauri-driver log" ((Get-Content $log -Raw -ErrorAction SilentlyContinue) + (Get-Content "$log.out" -Raw -ErrorAction SilentlyContinue))
+          exit $rc
+
+      - name: Tear down test LAN
+        if: ${{ always() && steps.lan.outcome != 'skipped' }}
+        shell: pwsh
+        run: ./.github/smoke/win-lan-teardown.ps1
+
+      - name: Uninstall GUI-test install
+        if: ${{ always() && steps.guiinstall.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $e = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*HomeNet*'
+          if ($e) { Start-Process $e.UninstallString.Trim('"') -ArgumentList '/S' -Wait }
+
+      - name: Upload screenshots, reports and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-windows-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/shots
+            ${{ runner.temp }}/hng-lan/*.json
+            ${{ runner.temp }}/hng-lan/*.html
+            ${{ runner.temp }}/hng-install-logs
+            ${{ runner.temp }}/winlan-services.log
+            ${{ runner.temp }}/tauri-driver.log
+            C:/hng-export
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ---------------------------------------------------------------- macOS
+  macos:
+    name: macOS app + CLI smoke
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: smoke-macos
+          workspaces: |
+            . -> target
+
+      - name: Install tauri-cli
+        run: |
+          if ! cargo tauri --version 2>/dev/null | grep -q '^tauri-cli 2\.'; then
+            cargo install tauri-cli --version "^2" --locked
+          fi
+          cargo tauri --version
+
+      - name: Build hng (release)
+        run: cargo build --release --locked -p hng-cli
+
+      - name: Build .app + .dmg (unsigned)
+        id: build
+        working-directory: ${{ env.TAURI_DIR }}
+        run: cargo tauri build --ci --bundles app,dmg
+
+      - name: CLI smoke (help, refusals, fix --list, wipe, real-network scope check)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/cli-smoke.ps1 -Hng target/release/hng -RealNetScan
+
+      - name: App bundle + launch smoke
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash .github/smoke/mac-app.sh target/release/bundle "$RUNNER_TEMP/shots"
+
+      - name: Upload evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-macos-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/shots
+            target/release/bundle/dmg/*.dmg
+          if-no-files-found: warn
+          retention-days: 7
