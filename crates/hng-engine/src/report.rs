@@ -338,7 +338,7 @@ mod tests {
             tags: vec![next()],
             detail: Some(next()),
         });
-        let mut f = Finding::new("X-1", Module::Exposure, Severity::Red, next())
+        let mut f = Finding::new("HOSTILE", Module::Exposure, Severity::Red, next())
             .what(next())
             .risk(next())
             .fix(next())
