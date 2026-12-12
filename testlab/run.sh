@@ -230,4 +230,7 @@ main() {
   return $fail
 }
 
-main "$@"
+# 被 run_more.sh 等脚本 source 时只提供函数，不执行。
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

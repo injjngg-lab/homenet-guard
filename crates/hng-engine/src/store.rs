@@ -27,12 +27,60 @@ pub struct NetworkState {
     pub gateway_mac: Option<String>,
     pub devices: BTreeMap<String, KnownDevice>,
     pub scans: u32,
+    /// 本机所在网段（如 192.168.1.0/24），网关 MAC 变化时用来找回同一个网络的记录。
+    #[serde(default)]
+    pub subnet: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
     /// 按“网关 MAC”区分不同网络（家里/公司），互不混淆。
     pub networks: BTreeMap<String, NetworkState>,
+}
+
+impl State {
+    /// 取这次体检对应的网络记录。
+    ///
+    /// 记录按网关 MAC 区分；但“网关 MAC 和上次不同”（换了路由器，或有设备冒充路由器）
+    /// 恰恰是 ARP-002 要发现的情况，只按 MAC 查找会把它当成一个从没见过的新网络，
+    /// 上次的网关 MAC 永远读不到。所以按 MAC 找不到时，再找“同一网段、且这次看到的
+    /// 其他设备里至少一半是它的已知设备”的记录，把它转到新的网关 MAC 下继续使用。
+    /// `seen` 是本次发现的设备 MAC（不含本机：同一台电脑会出现在不同网络里）。
+    pub fn network_for(
+        &mut self,
+        gateway_mac: &str,
+        subnet: Option<&str>,
+        seen: &[String],
+    ) -> &mut NetworkState {
+        if !self.networks.contains_key(gateway_mac) {
+            if let Some(subnet) = subnet {
+                let best = self
+                    .networks
+                    .iter()
+                    .filter(|(_, n)| n.subnet.as_deref() == Some(subnet))
+                    .filter_map(|(k, n)| {
+                        let known: Vec<&String> = n
+                            .devices
+                            .keys()
+                            .filter(|m| Some(m.as_str()) != n.gateway_mac.as_deref())
+                            .collect();
+                        let overlap = known.iter().filter(|m| seen.contains(m)).count();
+                        (overlap >= 1 && overlap * 2 >= known.len()).then(|| (overlap, k.clone()))
+                    })
+                    .max();
+                if let Some((_, old)) = best {
+                    if let Some(n) = self.networks.remove(&old) {
+                        self.networks.insert(gateway_mac.to_string(), n);
+                    }
+                }
+            }
+        }
+        let n = self.networks.entry(gateway_mac.to_string()).or_default();
+        if subnet.is_some() {
+            n.subnet = subnet.map(|s| s.to_string());
+        }
+        n
+    }
 }
 
 pub struct Store {
@@ -155,6 +203,42 @@ fn restrict_dir(_d: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn known(st: &mut State, gw: &str, subnet: &str, macs: &[&str]) {
+        let n = st.network_for(gw, Some(subnet), &[]);
+        n.gateway_mac = Some(gw.into());
+        n.scans = 1;
+        n.devices.insert(gw.into(), KnownDevice::default());
+        for m in macs {
+            n.devices.insert(m.to_string(), KnownDevice::default());
+        }
+    }
+
+    #[test]
+    fn gateway_mac_change_keeps_history() {
+        let mut st = State::default();
+        known(&mut st, "gw:old", "192.168.50.0/24", &["cam", "iot"]);
+        // 同一网段、其他设备都还在：找回上次的记录（上次网关 MAC 可用于 ARP-002）。
+        let seen = vec!["gw:new".to_string(), "cam".into(), "iot".into()];
+        let n = st.network_for("gw:new", Some("192.168.50.0/24"), &seen);
+        assert_eq!(n.gateway_mac.as_deref(), Some("gw:old"));
+        assert_eq!(n.scans, 1);
+        assert!(!st.networks.contains_key("gw:old"));
+    }
+
+    #[test]
+    fn different_network_is_not_merged() {
+        let mut st = State::default();
+        known(&mut st, "gw:home", "192.168.1.0/24", &["cam", "iot", "tv"]);
+        // 同样是 192.168.1.0/24，但设备几乎都不认识（例如公司网络）：当作新网络。
+        let seen = vec!["gw:office".to_string(), "printer".into(), "tv".into()];
+        let n = st.network_for("gw:office", Some("192.168.1.0/24"), &seen);
+        assert_eq!(n.scans, 0);
+        // 网段不同也不合并
+        let seen = vec!["cam".to_string(), "iot".into(), "tv".into()];
+        assert_eq!(st.network_for("gw:x", Some("10.0.0.0/24"), &seen).scans, 0);
+        assert!(st.networks.contains_key("gw:home"));
+    }
+
     #[test]
     fn roundtrip_and_wipe() {
         let dir = std::env::temp_dir().join(format!("hng-test-{}", crate::util::random_label(8)));

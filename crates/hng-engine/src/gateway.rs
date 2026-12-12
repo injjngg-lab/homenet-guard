@@ -240,7 +240,16 @@ pub fn evaluate(
         IpAddr::V4(v) => is_cgnat_v4(v) || v.is_private(),
         _ => false,
     });
+    let double_nat = matches!(wan, Some(IpAddr::V4(v)) if v.is_private());
     match (wan, cgnat) {
+        // 外网地址是 192.168.x.x 等私有地址：路由器上游还有一层光猫/路由器在做 NAT（双层 NAT），
+        // 不能说成“运营商内部地址”。
+        (Some(ip), Some(true)) if double_nat => out.push(
+            Finding::new("NAT-001", Module::Exposure, Severity::Green, "你家没有独立的公网 IPv4 地址（双层 NAT）")
+                .what(format!("路由器的外网地址是 {ip}，是私有地址：路由器上面还有一层光猫或路由器在做地址转换（双层 NAT）。"))
+                .risk("互联网上的人无法直接通过 IPv4 访问路由器后面的设备；但上游光猫本身的端口转发、DMZ 设置会决定哪些设备暴露在外（见光猫相关项）。IPv6 可能仍然可以直接访问（见 IPv6 项）。")
+                .evidence(format!("外网地址 {ip}（来源：UPnP/NAT-PMP）")),
+        ),
         (Some(ip), Some(true)) => out.push(
             Finding::new("NAT-001", Module::Exposure, Severity::Green, "你家没有独立的公网 IPv4 地址（运营商级 NAT）")
                 .what(format!("路由器的外网地址是 {ip}，属于运营商内部地址。"))
@@ -303,8 +312,10 @@ pub fn evaluate(
         }
         if igd.natpmp_enabled {
             lines.push(format!(
-                "NAT-PMP 已开启，外网地址 {:?}",
+                "NAT-PMP 已开启，外网地址 {}",
                 igd.natpmp_external_ip
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "未知".into())
             ));
         }
         let sev = if !risky.is_empty() && public {
@@ -313,7 +324,14 @@ pub fn evaluate(
             Severity::Yellow
         };
         out.push(
-            Finding::new("UPNP-001", Module::Gateway, sev, if risky.is_empty() { "路由器开启了 UPnP（自动端口映射）".to_string() } else { format!("有 {} 个设备通过 UPnP 在公网上开了端口", risky.len()) })
+            Finding::new("UPNP-001", Module::Gateway, sev, if risky.is_empty() {
+                "路由器开启了 UPnP（自动端口映射）".to_string()
+            } else if public {
+                format!("有 {} 个设备通过 UPnP 在公网上开了端口", risky.len())
+            } else {
+                // 没有公网 IPv4（或未能确认）时，映射暂时不会暴露到公网，标题不能说“在公网上开了端口”。
+                format!("有 {} 个设备通过 UPnP 在路由器上开了对外端口", risky.len())
+            })
                 .strength(if sev == Severity::Red { Strength::Strong } else { Strength::Medium })
                 .what(format!(
                     "路由器开启了 UPnP{}，局域网里的任何设备都可以不经你同意，自动在路由器上打开对外端口。当前共有 {} 条映射。",

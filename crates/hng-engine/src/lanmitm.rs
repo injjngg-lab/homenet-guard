@@ -146,7 +146,8 @@ pub fn parse_offer(b: &[u8], xid: u32, from: Ipv4Addr) -> Option<Offer> {
             continue;
         }
         if i + 1 >= b.len() {
-            break;
+            // 选项头被截断：畸形报文，和选项值越界一样整体丢弃（不能当成一个 DHCP 服务器）。
+            return None;
         }
         let len = b[i + 1] as usize;
         let v = b.get(i + 2..i + 2 + len)?;
@@ -311,5 +312,23 @@ mod tests {
         assert_eq!(p.server_id, Some("192.168.1.1".parse().unwrap()));
         assert_eq!(p.dns.len(), 2);
         assert!(parse_offer(&o, xid + 1, "192.168.1.1".parse().unwrap()).is_none());
+    }
+    #[test]
+    fn malformed_offers_rejected() {
+        let xid = 7;
+        let mut base = build_discover(xid, [2, 1, 2, 3, 4, 5]);
+        base.truncate(240);
+        base[0] = 2;
+        let from = "192.168.1.66".parse().unwrap();
+        // 选项头被截断（只有类型码，没有长度）
+        let mut t = base.clone();
+        t.extend_from_slice(&[53, 1, 2, 54]);
+        assert!(parse_offer(&t, xid, from).is_none());
+        // 选项值越界
+        let mut t = base.clone();
+        t.extend_from_slice(&[53, 1, 2, 6, 250, 1, 2, 3]);
+        assert!(parse_offer(&t, xid, from).is_none());
+        // 太短
+        assert!(parse_offer(&base[..100], xid, from).is_none());
     }
 }

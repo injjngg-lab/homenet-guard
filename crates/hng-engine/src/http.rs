@@ -322,7 +322,8 @@ fn dechunk(mut b: &[u8]) -> Vec<u8> {
             break;
         }
         let start = p + 2;
-        let end = (start + size).min(b.len());
+        // chunk 长度来自不可信设备（可能是 ffffffffffffffff）：用饱和加法，避免溢出崩溃。
+        let end = start.saturating_add(size).min(b.len());
         out.extend_from_slice(&b[start..end]);
         if end + 2 > b.len() {
             break;
@@ -335,7 +336,9 @@ fn dechunk(mut b: &[u8]) -> Vec<u8> {
 /// 从 HTML 中提取 <title>。
 pub fn html_title(body: &[u8]) -> Option<String> {
     let s = String::from_utf8_lossy(body);
-    let l = s.to_lowercase();
+    // 只做 ASCII 小写：to_lowercase() 会改变部分字符的字节长度（如 'İ'），
+    // 导致在 l 上找到的下标用于切 s 时错位甚至落在多字节字符中间而崩溃。
+    let l = s.to_ascii_lowercase();
     let a = l.find("<title")?;
     let a2 = l[a..].find('>')? + a + 1;
     let b = l[a2..].find("</title")? + a2;
@@ -358,6 +361,25 @@ mod tests {
         assert_eq!(r.body, b"hello world");
         assert_eq!(r.header("server"), Some("x"));
         assert_eq!(response_complete(raw), Some(true));
+    }
+    #[test]
+    fn hostile_chunk_size_does_not_panic() {
+        // 设备返回超大的 chunk 长度：不能因整数溢出/越界切片而崩溃。
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nAAAA\r\n0\r\n\r\n";
+        let r = parse_response(raw).unwrap();
+        assert!(r.body.starts_with(b"AAAA"));
+    }
+    #[test]
+    fn title_with_case_folding_chars() {
+        // 'İ' 小写后字节数变长：下标不能错位到多字节字符中间。
+        assert_eq!(
+            html_title("İİİ<title>中文路由器</title>".as_bytes()).as_deref(),
+            Some("中文路由器")
+        );
+        assert_eq!(
+            html_title("İ<title>中文</title>".as_bytes()).as_deref(),
+            Some("中文")
+        );
     }
     #[test]
     fn title() {
