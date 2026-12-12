@@ -105,19 +105,26 @@ jobs:
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        # 版本号来自标签名（git 允许标签名含 $ ( ) ; ` 等字符）：经环境变量传入，不直接拼进脚本。
+        env:
+          HNG_VERSION: ${{ steps.ver.outputs.version }}
+          HNG_TARGET: ${{ matrix.target }}
         run: |
-          $name = "hng-${{ steps.ver.outputs.version }}-${{ matrix.target }}"
+          $name = "hng-$env:HNG_VERSION-$env:HNG_TARGET"
           New-Item -ItemType Directory -Force -Path "pkg/$name", dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/hng.exe", LICENSE, README.md "pkg/$name/"
+          Copy-Item "target/$env:HNG_TARGET/release/hng.exe", LICENSE, README.md "pkg/$name/"
           Compress-Archive -Path "pkg/$name" -DestinationPath "dist/$name.zip"
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          HNG_VERSION: ${{ steps.ver.outputs.version }}
+          HNG_TARGET: ${{ matrix.target }}
         run: |
-          name="hng-${{ steps.ver.outputs.version }}-${{ matrix.target }}"
+          name="hng-${HNG_VERSION}-${HNG_TARGET}"
           mkdir -p "pkg/$name" dist
-          cp "target/${{ matrix.target }}/release/hng" LICENSE README.md "pkg/$name/"
+          cp "target/${HNG_TARGET}/release/hng" LICENSE README.md "pkg/$name/"
           tar -C pkg -czf "dist/$name.tar.gz" "$name"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
