@@ -6,6 +6,7 @@ pub mod discovery;
 pub mod dnscheck;
 pub mod dnsmsg;
 pub mod exposure;
+pub mod fwvuln;
 pub mod gateway;
 pub mod http;
 pub mod httpinject;
