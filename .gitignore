@@ -1,0 +1,4 @@
+target/
+*.swp
+/dist/
+node_modules/

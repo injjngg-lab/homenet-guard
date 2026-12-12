@@ -1,0 +1,313 @@
+//! 模块 5（部分）：局域网内的欺骗检测——ARP 欺骗、恶意/多余的 DHCP 服务器。
+
+use crate::context::Context;
+use crate::model::{Device, Finding, Module, Severity, Strength};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::time::Duration;
+
+/// ARP 检查：网关 MAC 是否被其他 IP 共用、是否与上次体检不同。
+pub fn check_arp(
+    ctx: &Context,
+    devices: &[Device],
+    previous_gateway_mac: Option<&str>,
+) -> Vec<Finding> {
+    let mut out = vec![];
+    let Some(gw) = ctx.net.gateway_v4 else {
+        out.push(
+            Finding::new("ARP-001", Module::Mitm, Severity::Gray, "未检测 ARP 欺骗")
+                .what("没有找到默认网关。"),
+        );
+        return out;
+    };
+    let gw_mac = devices
+        .iter()
+        .find(|d| d.ip == IpAddr::V4(gw))
+        .and_then(|d| d.mac.clone())
+        .or(ctx.net.gateway_mac.clone());
+    let Some(gw_mac) = gw_mac else {
+        out.push(
+            Finding::new("ARP-001", Module::Mitm, Severity::Gray, "未检测 ARP 欺骗")
+                .what("没能读取到网关的 MAC 地址。"),
+        );
+        return out;
+    };
+    let mut by_mac: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    for d in devices {
+        if let Some(m) = &d.mac {
+            by_mac.entry(m.clone()).or_default().insert(d.ip);
+        }
+    }
+    let sharing: Vec<IpAddr> = by_mac
+        .get(&gw_mac)
+        .map(|s| {
+            s.iter()
+                .cloned()
+                .filter(|ip| *ip != IpAddr::V4(gw))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ev = vec![format!("网关 {gw} 的 MAC：{gw_mac}")];
+    if let Some(p) = previous_gateway_mac {
+        ev.push(format!("上次体检记录的网关 MAC：{p}"));
+    }
+    if !sharing.is_empty() {
+        out.push(
+            Finding::new("ARP-001", Module::Mitm, Severity::Yellow, "有其他设备和路由器使用同一个 MAC 地址")
+                .strength(Strength::Medium)
+                .what(format!("局域网里的 {:?} 和路由器 {gw} 对应同一个硬件地址 {gw_mac}。", sharing))
+                .risk("这是 ARP 欺骗（冒充路由器截获全家流量）的典型特征。但如果你家用了无线中继器/扩展器，它们也会让多个地址显示同一个 MAC，属于正常现象。")
+                .fix("如果没有使用中继器：断开可疑设备，重启路由器后重新体检。持续出现请联系懂网络的朋友排查。")
+                .evidences(ev),
+        );
+    } else if let Some(p) = previous_gateway_mac.filter(|p| *p != gw_mac) {
+        out.push(
+            Finding::new(
+                "ARP-002",
+                Module::Mitm,
+                Severity::Yellow,
+                "路由器的硬件地址和上次体检不同",
+            )
+            .what(format!("上次体检时路由器的 MAC 是 {p}，这次是 {gw_mac}。"))
+            .risk(
+                "如果你最近换过路由器或光猫，这是正常的；否则可能有设备在冒充路由器（ARP 欺骗）。",
+            )
+            .fix("确认最近是否更换过路由器/光猫。如果没有，请断开陌生设备并重启路由器后重新体检。")
+            .evidences(ev),
+        );
+    } else {
+        out.push(
+            Finding::new(
+                "ARP-001",
+                Module::Mitm,
+                Severity::Green,
+                "未发现 ARP 欺骗迹象",
+            )
+            .what("路由器的硬件地址没有被其他设备冒用。")
+            .risk("一次体检只能看到当时的状态；间歇性的欺骗需要持续监控才能发现。")
+            .evidences(ev),
+        );
+    }
+    out
+}
+
+/// 构造 DHCPDISCOVER。使用随机的本地管理 MAC 作为客户端标识，并要求服务器广播回复。
+pub fn build_discover(xid: u32, chaddr: [u8; 6]) -> Vec<u8> {
+    let mut p = vec![0u8; 240];
+    p[0] = 1; // BOOTREQUEST
+    p[1] = 1; // Ethernet
+    p[2] = 6;
+    p[4..8].copy_from_slice(&xid.to_be_bytes());
+    p[10] = 0x80; // broadcast flag
+    p[28..34].copy_from_slice(&chaddr);
+    p[236..240].copy_from_slice(&[99, 130, 83, 99]); // magic cookie
+    p.extend_from_slice(&[53, 1, 1]); // DHCPDISCOVER
+    p.extend_from_slice(&[55, 4, 1, 3, 6, 15]); // 请求：子网掩码、路由器、DNS、域名
+    p.extend_from_slice(&[12, 3, b'h', b'n', b'g']);
+    p.push(255);
+    p
+}
+
+#[derive(Debug, Clone)]
+pub struct Offer {
+    pub from: Ipv4Addr,
+    pub server_id: Option<Ipv4Addr>,
+    pub offered: Ipv4Addr,
+    pub router: Vec<Ipv4Addr>,
+    pub dns: Vec<Ipv4Addr>,
+}
+
+pub fn parse_offer(b: &[u8], xid: u32, from: Ipv4Addr) -> Option<Offer> {
+    if b.len() < 240
+        || b[0] != 2
+        || b[4..8] != xid.to_be_bytes()
+        || b[236..240] != [99, 130, 83, 99]
+    {
+        return None;
+    }
+    let offered = Ipv4Addr::new(b[16], b[17], b[18], b[19]);
+    let mut o = Offer {
+        from,
+        server_id: None,
+        offered,
+        router: vec![],
+        dns: vec![],
+    };
+    let mut i = 240;
+    let mut is_offer = false;
+    while i < b.len() {
+        let code = b[i];
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= b.len() {
+            break;
+        }
+        let len = b[i + 1] as usize;
+        let v = b.get(i + 2..i + 2 + len)?;
+        let ips = |v: &[u8]| {
+            v.chunks_exact(4)
+                .map(|c| Ipv4Addr::new(c[0], c[1], c[2], c[3]))
+                .collect::<Vec<_>>()
+        };
+        match code {
+            53 => is_offer = v.first() == Some(&2),
+            54 => o.server_id = ips(v).first().cloned(),
+            3 => o.router = ips(v),
+            6 => o.dns = ips(v),
+            _ => {}
+        }
+        i += 2 + len;
+    }
+    if is_offer {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// 发送一次 DHCPDISCOVER，收集所有 OFFER。需要绑定 UDP 68 端口（通常需要管理员权限）。
+pub async fn probe_dhcp() -> Result<Vec<Offer>, String> {
+    let sock =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
+    sock.set_reuse_address(true).map_err(|e| e.to_string())?;
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    let _ = sock.set_reuse_port(true);
+    sock.set_broadcast(true).map_err(|e| e.to_string())?;
+    sock.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68)).into())
+        .map_err(|e| format!("无法监听 DHCP 客户端端口 68：{e}"))?;
+    sock.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    let s = tokio::net::UdpSocket::from_std(std_sock).map_err(|e| e.to_string())?;
+    let xid: u32 = rand::random();
+    let mut mac: [u8; 6] = rand::random();
+    mac[0] = (mac[0] | 0x02) & 0xFE; // 本地管理、单播
+    let pkt = build_discover(xid, mac);
+    s.send_to(&pkt, "255.255.255.255:67")
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut offers: Vec<Offer> = vec![];
+    let mut buf = vec![0u8; 1500];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, s.recv_from(&mut buf)).await
+        else {
+            break;
+        };
+        let IpAddr::V4(f) = from.ip() else { continue };
+        if let Some(o) = parse_offer(&buf[..n], xid, f) {
+            if !offers
+                .iter()
+                .any(|x| x.server_id == o.server_id && x.from == o.from)
+            {
+                offers.push(o);
+            }
+        }
+    }
+    Ok(offers)
+}
+
+pub async fn check_dhcp(ctx: &Context) -> Vec<Finding> {
+    match probe_dhcp().await {
+        Err(e) => vec![Finding::new(
+            "DHCP-001",
+            Module::Mitm,
+            Severity::Gray,
+            "未检测是否存在恶意 DHCP 服务器",
+        )
+        .what("这项检测需要管理员权限（监听系统的 DHCP 端口）。")
+        .risk("无法判断网络里是否有冒充路由器分配地址的设备。以管理员身份运行可检测此项。")
+        .evidence(e)],
+        Ok(offers) => {
+            let servers: BTreeSet<Ipv4Addr> = offers
+                .iter()
+                .map(|o| o.server_id.unwrap_or(o.from))
+                .collect();
+            let ev: Vec<String> = offers
+                .iter()
+                .map(|o| {
+                    format!(
+                        "DHCP 服务器 {}（来自 {}）：分配 {}，网关 {:?}，DNS {:?}",
+                        o.server_id.map(|s| s.to_string()).unwrap_or("?".into()),
+                        o.from,
+                        o.offered,
+                        o.router,
+                        o.dns
+                    )
+                })
+                .collect();
+            if servers.len() >= 2 {
+                vec![Finding::new("DHCP-001", Module::Mitm, Severity::Red, "网络中有多个 DHCP 服务器在分配地址")
+                    .strength(Strength::Strong)
+                    .what(format!("检测到 {} 个不同的 DHCP 服务器。正常家庭网络只应有一个（路由器）。", servers.len()))
+                    .risk("多出来的那个可能是被入侵的设备在冒充路由器，把你的流量引到它那里（中间人攻击）；也可能是误接了第二台没关 DHCP 的路由器。")
+                    .fix("找到多出来的服务器对应的设备：如果是第二台路由器，把它改为“AP/桥接模式”或关闭其 DHCP；如果不认识，立即断开它。")
+                    .evidences(ev)]
+            } else if offers.is_empty() {
+                vec![Finding::new(
+                    "DHCP-001",
+                    Module::Mitm,
+                    Severity::Gray,
+                    "未收到 DHCP 服务器的回应",
+                )
+                .what(
+                    "发出了 DHCP 探测，但没有服务器回应（可能使用了固定 IP，或路由器不回应探测）。",
+                )]
+            } else {
+                let o = &offers[0];
+                let gw = ctx.net.gateway_v4;
+                let odd_router =
+                    !o.router.is_empty() && gw.is_some() && !o.router.contains(&gw.unwrap());
+                if odd_router {
+                    vec![Finding::new(
+                        "DHCP-002",
+                        Module::Mitm,
+                        Severity::Yellow,
+                        "DHCP 分配的网关与当前网关不一致",
+                    )
+                    .what("DHCP 服务器告诉新设备的“网关”和你电脑正在用的网关不同。")
+                    .risk("可能是网络配置不一致，也可能有设备在引导新连接的设备走它那里。")
+                    .fix("登录路由器检查 DHCP 设置中的网关和 DNS。")
+                    .evidences(ev)]
+                } else {
+                    vec![Finding::new(
+                        "DHCP-001",
+                        Module::Mitm,
+                        Severity::Green,
+                        "只有一个 DHCP 服务器，未发现冒充者",
+                    )
+                    .evidences(ev)]
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dhcp_roundtrip() {
+        let xid = 0x12345678;
+        let d = build_discover(xid, [2, 1, 2, 3, 4, 5]);
+        assert_eq!(d[0], 1);
+        // 伪造一个 OFFER
+        let mut o = d.clone();
+        o.truncate(240);
+        o[0] = 2;
+        o[16..20].copy_from_slice(&[192, 168, 1, 100]);
+        o.extend_from_slice(&[
+            53, 1, 2, 54, 4, 192, 168, 1, 1, 3, 4, 192, 168, 1, 1, 6, 8, 223, 5, 5, 5, 114, 114,
+            114, 114, 255,
+        ]);
+        let p = parse_offer(&o, xid, "192.168.1.1".parse().unwrap()).unwrap();
+        assert_eq!(p.server_id, Some("192.168.1.1".parse().unwrap()));
+        assert_eq!(p.dns.len(), 2);
+        assert!(parse_offer(&o, xid + 1, "192.168.1.1".parse().unwrap()).is_none());
+    }
+}
