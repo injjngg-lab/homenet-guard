@@ -77,8 +77,9 @@ pub fn verify_chain(v: &WebPkiServerVerifier, chain: &[Vec<u8>], sni: &str) -> V
 }
 
 pub fn issuer_of(der: &[u8]) -> String {
+    // 签发者名称来自对方（可能是中间人）的证书，会进入结论和报告：去控制字符并截断。
     x509_parser::parse_x509_certificate(der)
-        .map(|(_, c)| c.issuer().to_string())
+        .map(|(_, c)| crate::util::clean_text(c.issuer().to_string().as_bytes(), 200))
         .unwrap_or_else(|_| "无法解析".into())
 }
 

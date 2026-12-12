@@ -320,6 +320,95 @@ mod tests {
         assert!(h.contains("<ol>"));
     }
 
+    use crate::model::*;
+
+    /// 用 `next()` 提供的字符串填满报告里所有设备可控的文本字段。
+    fn build(next: &mut dyn FnMut() -> String) -> Report {
+        let mut d = Device::new("192.168.1.9".parse().unwrap());
+        d.mac = Some(next());
+        d.vendor = Some(next());
+        d.model = Some(next());
+        d.hostnames = vec![next(), next()];
+        d.clues = vec![next()];
+        d.open_ports.push(OpenPort {
+            port: 80,
+            proto: "tcp".into(),
+            service: next(),
+            banner: Some(next()),
+            tags: vec![next()],
+            detail: Some(next()),
+        });
+        let mut f = Finding::new("X-1", Module::Exposure, Severity::Red, next())
+            .what(next())
+            .risk(next())
+            .fix(next())
+            .evidence(next());
+        f.guide = Some(crate::remedy::guides::Guide {
+            title: next(),
+            steps: vec![crate::remedy::guides::GuideStep {
+                text: next(),
+                note: Some(next()),
+            }],
+            applies_to: next(),
+            source_note: next(),
+            verified: false,
+        });
+        Report {
+            tool_version: next(),
+            started_at: next(),
+            finished_at: next(),
+            duration_secs: 1.0,
+            deep_scan: false,
+            score: 50,
+            network: NetworkSummary {
+                interface: next(),
+                local_ip: None,
+                local_mac: Some(next()),
+                subnet: Some(next()),
+                gateway_ip: None,
+                gateway_mac: Some(next()),
+                dns_servers: vec![],
+                has_global_ipv6: false,
+                wan_ip: None,
+                cgnat: None,
+            },
+            devices: vec![d],
+            findings: vec![f],
+            netlog: vec![NetLogEntry {
+                time: next(),
+                destination: next(),
+                purpose: next(),
+                bytes_sent: 0,
+                bytes_received: 0,
+            }],
+            out_of_scope: vec![next()],
+        }
+    }
+
+    fn structure(h: &str) -> [usize; 4] {
+        ['<', '>', '"', '\''].map(|c| h.matches(c).count())
+    }
+
+    proptest::proptest! {
+        /// 设备可控的字符串无论是什么，都不能改变 HTML 的结构：与全部填 "x" 的基线相比，
+        /// `< > " '` 的个数完全相同（多一个就意味着可以插入标签或截断属性），也不会出现 `<script`。
+        #[test]
+        fn hostile_strings_cannot_change_html_structure(
+            strings in proptest::collection::vec(
+                proptest::string::string_regex("[<>\"'&a-z /=;:()\\-]{0,24}|<script>alert(1)</script>|\"><img src=x onerror=alert(1)>|</textarea><svg/onload=1>").unwrap(),
+                1..40,
+            )
+        ) {
+            let mut it = strings.iter().map(|s| format!("x{s}")).cycle();
+            let hostile = to_html(&build(&mut || it.next().unwrap()));
+            let baseline = to_html(&build(&mut || "x".to_string()));
+            proptest::prop_assert_eq!(structure(&hostile), structure(&baseline));
+            proptest::prop_assert!(!hostile.to_ascii_lowercase().contains("<script"));
+            proptest::prop_assert!(!hostile.to_ascii_lowercase().contains("<img"));
+            proptest::prop_assert!(!hostile.to_ascii_lowercase().contains("<svg"));
+        }
+    }
+
     #[test]
     fn escaping() {
         assert_eq!(
