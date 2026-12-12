@@ -89,6 +89,11 @@ def common(rep):
     gw = device(rep, GW) or {}
     check("TL-WDR5620" in (gw.get("model") or ""), f"路由器型号来自 UPnP 描述（实际 {gw.get('model')}）")
     expect(rep, "DNS-001", "green")
+    # GW-CVE：离线漏洞库按 UPnP 型号 TL-WDR5620 命中 CVE-2024-46486（不在 KEV、固件版本未知）→ 绿色提示
+    expect(rep, "GW-CVE", "green")
+    cve = findings(rep, "GW-CVE")
+    ev = " ".join(cve[0]["evidence"]) if cve else ""
+    check("CVE-2024-46486" in ev and "数据截至" in ev, "GW-CVE 证据列出 CVE-2024-46486 与数据截止日期")
     expect(rep, "EXP-TELNET", "yellow", GW)
     # --no-internet：外网相关项必须如实标“未检测”，不能当作安全
     for r in ("DNS-004", "TLS-000", "HTTP-001"):

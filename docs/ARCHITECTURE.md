@@ -10,7 +10,7 @@ homenet-guard/
 │   ├── hng-engine/     检测引擎（库）。所有检测逻辑都在这里，界面层只调用 scan::run
 │   └── hng-cli/        命令行版，二进制名 hng
 ├── apps/desktop/       桌面版（Tauri 2，开发中）：src-tauri/ 为 Rust 外壳，ui/ 为静态前端
-├── scripts/            数据生成脚本（如 build_oui.py：把 IEEE OUI 数据转换为内置离线表）
+├── scripts/            数据生成脚本（build_oui.py：IEEE OUI → 内置离线表；build_fwvuln.py：CVE List + CISA KEV → 路由器/光猫固件漏洞表）
 ├── deny.toml           cargo-deny 配置（许可证、依赖来源、漏洞）
 └── .github/workflows/  CI（ci.yml）与发布（release.yml）
 ```
@@ -38,7 +38,7 @@ homenet-guard/
 | 安全边界 | `scope.rs` | 只允许主动探测本机所在私有网段，见下文 |
 | 本机网络 | `netinfo.rs` | 网卡、网段、网关、DNS、ARP 邻居表 |
 | 设备发现（模块 1） | `discovery.rs`、`oui.rs`、`identify.rs` | TCP 探测 + ARP、mDNS、SSDP/UPnP、NetBIOS；离线 MAC 厂商表；打分制设备识别 |
-| 路由器与光猫（模块 2） | `gateway.rs`、`upnp.rs` | 品牌型号、上游光猫、管理页 HTTP、TR-069、NAT/CGNAT、IPv6；UPnP IGD / NAT-PMP 只读查询 |
+| 路由器与光猫（模块 2） | `gateway.rs`、`upnp.rs`、`fwvuln.rs` | 品牌型号、上游光猫、管理页 HTTP、TR-069、NAT/CGNAT、IPv6；UPnP IGD / NAT-PMP 只读查询；离线固件已知漏洞查询（GW-CVE，见下文） |
 | 网络暴露面（模块 3） | `portscan.rs`、`exposure.rs` | TCP 全连接扫描与轻量协议探测；危险服务与后门特征判定 |
 | WiFi 安全（模块 4） | `wifi.rs` | Windows wlanapi（信息元素解析）/ Linux nmcli / macOS system_profiler；密码强度（zxcvbn） |
 | 劫持与中间人（模块 5） | `dnscheck.rs`、`dnsmsg.rs`、`tlscheck.rs`、`httpinject.rs`、`lanmitm.rs` | DNS 劫持/拦截/篡改、TLS 证书伪造与额外根证书、HTTP 注入、ARP 欺骗、恶意 DHCP |
@@ -48,6 +48,15 @@ homenet-guard/
 | 基础设施 | `http.rs`、`util.rs` | 极简 HTTP/1.1 客户端（连指定 IP、不跟随跳转、限大小与超时）；时间、MAC、子进程、文本清洗 |
 
 命令行入口：`crates/hng-cli/src/main.rs`（`hng scan`、`hng wipe`）。
+
+## 固件已知漏洞（GW-CVE）
+
+`fwvuln.rs` 查询内置的 `data/fwvuln.json.gz`（约 350 KB，7353 条 CVE，数据截至 2026-12-12；来源、许可与重建方法见 `crates/hng-engine/data/fwvuln.SOURCES.md`）。扫描时完全离线。
+
+- 型号来源：网关/上游光猫的 UPnP 描述（`Device.model`、IGD modelName）、管理页面标题等；品牌必须一致、型号归一化（大写、去掉品牌名/`TL-`/`ZXHN`/`EchoLife` 前缀、括号与硬件版本号）后完全相同才算命中。只写了厂商、没写具体型号的记录一律不报。
+- 可信度：`Exact`（CNA 结构化版本表达式明确包含当前固件版本）、`ModelOnly`（不知道固件版本）、`Possible`（版本格式无法比较，或型号/版本取自描述文字或 CISA ADP 补充、或记录写了硬件版本）。版本比较只在两边格式一致、至少两段数字时进行，否则视为无法判断。
+- 结论等级：`Exact` 且在 KEV → 红；`Exact` 且 CVSS ≥ 7（或未提供 CVSS）→ 黄；只匹配型号/无法比较版本时，若该型号有 KEV 漏洞 → 黄（“可能受影响”，不标红），否则 → 绿色提示（列出 CVE，不计为问题）；型号未识别或品牌不在库中 → 灰。
+- 不登录时没有固件版本，结论最多为“可能受影响”。路由器登录检测读到固件版本后调用 `fwvuln::evaluate_firmware(brand, model, Some(version))` 得到同一规则编号的精确结论。
 
 ## 检测范围边界（只检测自己的网络）
 

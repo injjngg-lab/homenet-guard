@@ -228,11 +228,13 @@ pub fn evaluate(
             })
             .fix("手动登录路由器管理页面确认：1. 管理密码不是默认的 admin 或贴纸上的初始密码；2. 没有你不认识的端口转发或 DMZ；3. “远程管理/外网访问”已关闭；4. DNS 为自动获取或你信任的地址。"),
     );
-    out.push(
-        Finding::new("GW-CVE", Module::Gateway, Severity::Gray, "固件已知漏洞未检测")
-            .what("“型号 + 固件版本 → 已知漏洞”数据库正在建设中，当前版本无法判断固件是否有已知漏洞。")
-            .fix("登录路由器检查是否有固件更新，开启自动升级。使用超过 5 年、厂商已停止更新的路由器建议更换。"),
-    );
+    // GW-CVE：离线固件已知漏洞库（见 fwvuln.rs）。不登录时固件版本未知，结论最多为“可能受影响”；
+    // 路由器登录检测读到固件版本后可调用 crate::fwvuln::evaluate_firmware 得到精确结论。
+    out.push(crate::fwvuln::gateway_finding(
+        gw,
+        upstream,
+        igd.model.as_deref(),
+    ));
 
     // 3. 公网地址与 CGNAT
     let wan: Option<IpAddr> = igd.external_ip.or(igd.natpmp_external_ip.map(IpAddr::V4));
