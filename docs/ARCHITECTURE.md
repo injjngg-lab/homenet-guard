@@ -64,10 +64,13 @@ homenet-guard/
 “只检测用户自己的网络”在代码层面由 `scope.rs` 强制执行：
 
 - `Scope` 由本机网卡的**私有**网段建立；本机若不在私有网段（例如直接拿到公网地址），引擎拒绝运行主动扫描。
+- 默认网卡像 VPN/隧道（网卡类型 Tunnel/PPP，或名称/描述为 tun*/wg*/utun*/WireGuard/TAP-Windows/AnyConnect 等，见 `netinfo::looks_like_tunnel`）时拒绝体检和修复：全局 VPN 下“本网段”属于 VPN 服务商或公司。
+- 网关不在本网段时（点对点链路等），不对它发送任何探测（SSDP 单播、NAT-PMP 也一样）。
 - 所有主动探测（端口扫描、服务探测、UPnP 查询等）在发包前都要经过 `Scope::check`；不在本机私有网段内的地址一律拒绝，即使调用方传入了别的地址。
 - 唯一的扩展口是 `Scope::allow_extra`，**只接受私有地址**，目前只用于上游光猫探测（`gateway.rs` 中固定的 `192.168.1.1`、`192.168.0.1`、`192.168.100.1`、`192.168.1.254`）。
 - 探测只读取公开的握手信息（欢迎横幅、HTTP 标题、TLS 证书、无需认证服务的握手应答），**不尝试任何密码、不读取设备数据、不修改设置**；UPnP 只调用读取类操作，绝不添加或删除端口映射。
 - 每台设备有并发连接上限，保护低端 IoT 设备。
+- 恶意设备拖慢体检的路径都有总时限：每台设备的服务探测 60 秒（深度 180 秒，超时的端口仍列为开放、不臆造服务）；UPnP 映射表读取 30 秒（没读完会写进证据）；SSDP 描述文件各设备并行读取；mDNS/SSDP 每台设备每类信息最多 16 条。
 
 对外部互联网的访问不属于“扫描”，只限于 README“本软件的联网行为”中列出的固定地址，并全部记入报告中的联网记录（`Context::log_net`）。`--no-internet`（`Options::allow_internet = false`）可关闭 DoH 比对、TLS 站点检测和 HTTP 注入检测。
 
@@ -102,6 +105,8 @@ homenet-guard/
 - **唯一需要特权的检测是恶意 DHCP 服务器探测**（`lanmitm.rs::check_dhcp`）：它要绑定 UDP 68 端口发送 DHCPDISCOVER 并收集所有 OFFER。普通权限下绑定失败，该项如实标为“未检测”，不影响其余检测。
 - **不监听任何网络端口**：所有套接字都是主动发起的客户端连接，或绑定在临时端口上用于接收自己查询的应答（mDNS/SSDP/DNS/NAT-PMP）；DHCP 探测在需要时临时绑定 UDP 68，结束即关闭。没有任何服务端监听。
 - 读取系统信息时调用的外部程序：`arp`、`nmcli`（Linux）、`system_profiler`（macOS），均以固定参数调用，不经过 shell。
+  Windows 一律用 `%SystemRoot%\System32\<程序>.exe` 的绝对路径、macOS 用 `/usr/sbin/…`（`util::system_program`）：
+  Windows 按名字启动程序时会先查找本程序所在目录，放在“下载”文件夹里以管理员身份运行时，旁边被放置的同名 exe 会被提权执行。
 - 一键修复修改本机 DNS 需要管理员权限（`netsh`/`networksetup`/`nmcli`/`resolvectl`）；没有权限时如实提示“需要管理员权限”，不做任何修改。
 - `unsafe` 代码：引擎 `#![deny(unsafe_code)]`，命令行 `#![forbid(unsafe_code)]`；唯一例外是 `wifi.rs` 中调用 Windows Native WiFi API 的 FFI 部分（局部 `#[allow(unsafe_code)]`）。
 
@@ -111,8 +116,9 @@ homenet-guard/
 
 - 位置：系统的本地应用数据目录下的 `HomeNetGuard/`（可用 `--data-dir` 指定）；
 - 内容：每个网络（以网关 MAC 区分）的已知设备清单、上次的网关 MAC、体检次数——用于陌生设备提醒和 ARP 变化检测；
-- 加密：ChaCha20-Poly1305，密钥存于同目录的独立文件 `state.key`，仅当前用户可读（Unix 0600；Windows 依赖用户目录默认 ACL）；后续计划迁移到系统密钥库（Windows DPAPI / macOS 钥匙串）；
-- 清除：`hng wipe` 删除密钥文件与数据，历史数据立即不可恢复；
+- 加密：ChaCha20-Poly1305，密钥存于同目录的独立文件 `state.key`，仅当前用户可读（Unix 0600，已存在的文件也会收紧；Windows 依赖用户目录默认 ACL）；后续计划迁移到系统密钥库（Windows DPAPI / macOS 钥匙串）；
+- 文件格式 `HNG2`：魔数 + 12 字节随机 nonce + 密文，数据块名称（`state`、`fixbackup-<编号>`）作为 AEAD 附加认证数据，互换/改名的文件解密失败；旧格式 `HNG1`（无附加数据）只读兼容；
+- 清除：`hng wipe` 先删除密钥文件（删不掉就报错，不会谎称“已删除”），再删除数据与残留的临时文件，历史数据立即不可恢复；
 - WiFi 密码只在内存中评估强度，使用 `Zeroizing` 在用后清零，从不写入磁盘。
 
 ## 不受信任的输入
