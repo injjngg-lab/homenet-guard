@@ -90,20 +90,15 @@ $idx = $a.ifIndex
 Section "test LAN: addresses, gateway, DNS"
 New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.10" -PrefixLength 24 | Out-Null
 # 默认网关：Windows 会把“下一跳是本机地址”的路由改写成在链路上（下一跳 0.0.0.0，报告里网关为空）。
-# 尝试：先加路由（此时 .1 还不存在），再把 .1 放到另一块环回网卡“HNG Test Router”上。
+# 曾尝试把 .1 放到第二块环回网卡上来保留网关，实测（run 49020555197）网关仍为空，且从 .10 连不到另一块网卡上的 .1，
+# 所以 .1 和 .20 一样放在测试网卡上。
 try {
     New-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -NextHop "$Net.1" -RouteMetric 9000 -PolicyStore ActiveStore | Out-Null
     Pass "high-metric default route via $Net.1 on the test adapter"
 } catch {
     Fail "could not add gateway route: $($_.Exception.Message)"
 }
-$r = New-LoopbackAdapter 'HNG Test Router'
-if ($r) {
-    New-NetIPAddress -InterfaceIndex $r.ifIndex -IPAddress "$Net.1" -PrefixLength 32 -SkipAsSource $true | Out-Null
-    "HNG_LAN_ROUTER_IFINDEX=$($r.ifIndex)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-} else {
-    New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.1" -PrefixLength 24 -SkipAsSource $true | Out-Null
-}
+New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.1" -PrefixLength 24 -SkipAsSource $true | Out-Null
 New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.20" -PrefixLength 24 -SkipAsSource $true | Out-Null
 Start-Sleep 3
 $gwNow = (Get-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue).NextHop

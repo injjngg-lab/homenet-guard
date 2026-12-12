@@ -236,12 +236,58 @@ pub async fn check_dhcp(ctx: &Context) -> Vec<Finding> {
         .what("这项检测需要管理员权限（监听系统的 DHCP 端口）。")
         .risk("无法判断网络里是否有冒充路由器分配地址的设备。以管理员身份运行可检测此项。")
         .evidence(e)],
-        Ok(offers) => evaluate_offers(&offers, ctx.net.gateway_v4),
+        Ok(offers) => evaluate_offers(&offers, ctx.net.gateway_v4, ctx.net.v4),
     }
 }
 
 /// 根据收到的 OFFER 判断是否有多余/冒充的 DHCP 服务器（纯函数，便于测试）。
-pub fn evaluate_offers(offers: &[Offer], gw: Option<Ipv4Addr>) -> Vec<Finding> {
+///
+/// `subnet` 是本次体检的网段。DHCP 探测是从系统选的网卡广播出去的：电脑有多块网卡
+///（虚拟机网卡、Docker、第二块网卡）时，回应可能来自别的网络。只有来源地址或分配地址
+/// 落在本网段的回应才算“本网络的 DHCP 服务器”，其余的只列在证据里，不参与判断，
+/// 以免拿别的网络的结果给本网络打“正常”。
+pub fn evaluate_offers(
+    offers: &[Offer],
+    gw: Option<Ipv4Addr>,
+    subnet: Option<ipnet::Ipv4Net>,
+) -> Vec<Finding> {
+    let (local, foreign): (Vec<Offer>, Vec<Offer>) = match subnet {
+        Some(net) => offers
+            .iter()
+            .cloned()
+            .partition(|o| net.contains(&o.from) || net.contains(&o.offered)),
+        None => (offers.to_vec(), vec![]),
+    };
+    let foreign_ev: Vec<String> = foreign
+        .iter()
+        .map(|o| {
+            format!(
+                "未计入：来自其他网络的回应 {}（分配 {}），可能是另一块网卡所在的网络",
+                o.from, o.offered
+            )
+        })
+        .collect();
+    if local.is_empty() && !foreign.is_empty() {
+        return vec![Finding::new(
+            "DHCP-001",
+            Module::Mitm,
+            Severity::Gray,
+            "未能在当前网络上完成 DHCP 检测",
+        )
+        .what(
+            "发出了 DHCP 探测，但收到的回应都来自电脑上另一块网卡所在的网络，不是本次体检的网络。",
+        )
+        .risk("无法判断你家网络里是否有冒充路由器分配地址的设备。")
+        .evidences(foreign_ev)];
+    }
+    let mut out = evaluate_local_offers(&local, gw);
+    for f in &mut out {
+        f.evidence.extend(foreign_ev.iter().cloned());
+    }
+    out
+}
+
+fn evaluate_local_offers(offers: &[Offer], gw: Option<Ipv4Addr>) -> Vec<Finding> {
     // 服务器身份同时看“报文来源地址”和报文里自称的“服务器标识”（选项 54）：
     // 冒充者可以在选项 54 里填路由器的地址，只看选项 54 会把两台服务器当成一台。
     let servers: BTreeSet<Ipv4Addr> = offers
@@ -389,7 +435,7 @@ mod tests {
     fn dhcp_evaluation() {
         let gw = Some("192.168.1.1".parse().unwrap());
         let sev = |o: &[Offer]| {
-            let f = evaluate_offers(o, gw);
+            let f = evaluate_offers(o, gw, Some("192.168.1.0/24".parse().unwrap()));
             (f[0].rule_id.clone(), f[0].severity)
         };
         // 只有路由器
@@ -417,5 +463,26 @@ mod tests {
         let odd = offer("192.168.1.1", Some("192.168.1.1"), "192.168.1.2");
         assert_eq!(sev(&[odd]), ("DHCP-002".into(), Severity::Yellow));
         assert_eq!(sev(&[]).1, Severity::Gray);
+    }
+
+    #[test]
+    fn dhcp_offers_from_other_adapters_are_not_counted() {
+        // 实测于 GitHub Windows 机器：体检网段是 192.168.77.0/24，DHCP 回应却来自另一块网卡的 Azure 网络。
+        let net = Some("192.168.77.0/24".parse().unwrap());
+        let mut azure = offer("168.63.129.16", Some("168.63.129.16"), "10.1.0.1");
+        azure.offered = "10.1.0.33".parse().unwrap();
+        let f = evaluate_offers(std::slice::from_ref(&azure), None, net);
+        assert_eq!(f[0].severity, Severity::Gray);
+        assert!(f[0].evidence.iter().any(|e| e.contains("168.63.129.16")));
+        // 本网络有一台正常服务器，另一网络的回应不应变成“多个 DHCP 服务器”
+        let mut home = offer("192.168.77.1", Some("192.168.77.1"), "192.168.77.1");
+        home.offered = "192.168.77.50".parse().unwrap();
+        let gw = Some("192.168.77.1".parse().unwrap());
+        let f = evaluate_offers(&[home, azure], gw, net);
+        assert_eq!(
+            (f[0].rule_id.as_str(), f[0].severity),
+            ("DHCP-001", Severity::Green)
+        );
+        assert!(f[0].evidence.iter().any(|e| e.starts_with("未计入")));
     }
 }
