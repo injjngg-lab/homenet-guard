@@ -510,6 +510,7 @@ mod tests {
             wan_ip: None,
             cgnat: None,
             is_wireless_hint: false,
+            is_tunnel_hint: false,
         };
         let scope = Scope::new(vec!["192.168.1.10/24".parse().unwrap()], vec![]).unwrap();
         Context::new(net, scope, opts, None)

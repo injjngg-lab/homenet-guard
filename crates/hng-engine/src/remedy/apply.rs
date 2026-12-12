@@ -796,6 +796,12 @@ fn env(
     progress: Option<ProgressFn>,
 ) -> Result<Env, FixError> {
     let net = LocalNet::detect().map_err(|e| FixError::Net(e.to_string()))?;
+    if net.is_tunnel_hint {
+        return Err(FixError::Net(format!(
+            "当前默认网络是 VPN/隧道（{}），请先断开 VPN 再修复",
+            net.iface_name
+        )));
+    }
     let v4 = net.v4.ok_or(FixError::Net("本机没有 IPv4 地址".into()))?;
     let gw = net
         .gateway_v4

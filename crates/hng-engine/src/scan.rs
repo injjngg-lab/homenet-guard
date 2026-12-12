@@ -32,6 +32,8 @@ pub enum ScanError {
     Scope(#[from] crate::scope::ScopeError),
     #[error("本机没有 IPv4 地址，可能没有连接网络")]
     NoIpv4,
+    #[error("当前默认网络是 VPN/隧道（{0}），它的“本网段”属于 VPN 服务商或公司，不是你家的网络，已拒绝扫描。请先断开 VPN 再体检。")]
+    Tunnel(String),
 }
 
 pub async fn run(
@@ -45,6 +47,9 @@ pub async fn run(
     let started = std::time::Instant::now();
     let started_at = util::now_rfc3339();
     let net = LocalNet::detect().map_err(|e| ScanError::Net(e.to_string()))?;
+    if net.is_tunnel_hint {
+        return Err(ScanError::Tunnel(net.iface_name.clone()));
+    }
     let v4 = net.v4.ok_or(ScanError::NoIpv4)?;
     let scope = Scope::new(vec![v4], net.v6.clone())?;
     let mut ctx = Context::new(net, scope, opts, progress);
@@ -364,6 +369,7 @@ mod tests {
             wan_ip: None,
             cgnat: None,
             is_wireless_hint: false,
+            is_tunnel_hint: false,
         }
     }
 

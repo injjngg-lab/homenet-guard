@@ -21,6 +21,8 @@ pub struct LocalNet {
     pub wan_ip: Option<IpAddr>,
     pub cgnat: Option<bool>,
     pub is_wireless_hint: bool,
+    /// 默认网卡像是 VPN/隧道（全局 VPN 时默认路由走隧道，“本网段”是 VPN 服务商或公司的网络）。
+    pub is_tunnel_hint: bool,
 }
 
 impl LocalNet {
@@ -51,6 +53,14 @@ impl LocalNet {
             || name_l.contains("wireless")
             || name_l.contains("无线")
             || name_l.starts_with("wl");
+        let is_tunnel_hint = looks_like_tunnel(
+            matches!(
+                iface.if_type,
+                netdev::interface::types::InterfaceType::Tunnel
+                    | netdev::interface::types::InterfaceType::Ppp
+            ),
+            &name_l,
+        );
         Ok(LocalNet {
             iface_name: iface
                 .friendly_name
@@ -70,6 +80,7 @@ impl LocalNet {
             wan_ip: None,
             cgnat: None,
             is_wireless_hint,
+            is_tunnel_hint,
         })
     }
 
@@ -95,6 +106,59 @@ impl LocalNet {
             cgnat: self.cgnat,
         }
     }
+}
+
+/// 判断默认网卡是否像 VPN/隧道。`name_l` 为小写的“名称 友好名称 描述”。
+///
+/// 只检测用户自己的网络：开着全局 VPN 时，系统默认网卡是 VPN 隧道，它的“本网段”
+/// （如 10.8.0.0/24）属于 VPN 服务商或公司，而不是用户的家。这种情况拒绝扫描。
+/// PPPoE 拨号（电脑直接拨号）时拿到的是公网地址，安全边界本来就会拒绝；这里一并识别。
+pub fn looks_like_tunnel(type_is_tunnel: bool, name_l: &str) -> bool {
+    if type_is_tunnel {
+        return true;
+    }
+    let first = name_l.split_whitespace().next().unwrap_or("");
+    const PREFIXES: &[&str] = &[
+        "tun",
+        "tap",
+        "wg",
+        "utun",
+        "ppp",
+        "ipsec",
+        "gpd",
+        "zt",
+        "tailscale",
+        "nordlynx",
+        "proton",
+        "cscotun",
+    ];
+    let prefix_hit = PREFIXES.iter().any(|p| {
+        first.starts_with(p)
+            && first[p.len()..]
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == '_' || c == '.')
+    });
+    const WORDS: &[&str] = &[
+        "vpn",
+        "wireguard",
+        "openvpn",
+        "tap-windows",
+        "wintun",
+        "anyconnect",
+        "globalprotect",
+        "pangp",
+        "fortinet",
+        "fortissl",
+        "zerotier",
+        "tailscale",
+        "juniper",
+        "pulse secure",
+        "sonicwall",
+        "l2tp",
+        "pptp",
+        "ikev2",
+    ];
+    prefix_hit || WORDS.iter().any(|w| name_l.contains(w))
 }
 
 /// 读取系统邻居表（ARP 缓存）：IP → MAC。只返回已解析的单播条目。
@@ -178,5 +242,35 @@ mod tests {
         let m = parse_neighbors(t);
         assert_eq!(m[&"192.168.0.1".parse().unwrap()], "00:1e:2a:0b:0c:0d");
         assert_eq!(m.len(), 1);
+    }
+
+    #[test]
+    fn tunnel_detection() {
+        for n in [
+            "tun0  ",
+            "wg0 wg0 ",
+            "utun3  ",
+            "ppp0  ",
+            "以太网 2 tap-windows adapter v9",
+            "{guid} 本地连接 wireguard tunnel",
+            "{guid} vpn cisco anyconnect secure mobility client virtual miniport adapter",
+            "gpd0  ",
+        ] {
+            assert!(looks_like_tunnel(false, n), "{n}");
+        }
+        for n in [
+            "eth0  ",
+            "enp3s0  ",
+            "wlan0  ",
+            "wlp2s0  ",
+            "en0  ",
+            "veth-pc  ",
+            "{guid} wlan intel(r) wi-fi 6 ax201 160mhz",
+            "{guid} 以太网 realtek pcie gbe family controller",
+            "tunnelbroker-like-name-but-not  ",
+        ] {
+            assert!(!looks_like_tunnel(false, n), "{n}");
+        }
+        assert!(looks_like_tunnel(true, "eth0"));
     }
 }
