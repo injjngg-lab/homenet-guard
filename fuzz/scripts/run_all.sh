@@ -33,7 +33,8 @@ dict() {
 }
 
 python3 -I scripts/gen_seeds.py corpus >/dev/null
-cargo +nightly fuzz build -s none --debug-assertions
+# 预编译的 cargo-fuzz 可能是 musl 版，会默认用 musl 目标；这里显式指定。
+cargo +nightly fuzz build -s none --debug-assertions --target x86_64-unknown-linux-gnu
 
 status=0
 for t in "${TARGETS[@]}"; do
