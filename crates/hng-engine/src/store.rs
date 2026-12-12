@@ -5,7 +5,7 @@
 //!   后续版本会把密钥迁移到系统密钥库（Windows DPAPI / macOS 钥匙串）；
 //! - “一键清空”删除密钥文件，历史数据立即不可恢复。
 
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -87,7 +87,11 @@ pub struct Store {
     dir: PathBuf,
 }
 
-const MAGIC: &[u8; 4] = b"HNG1";
+/// 旧格式：没有附加认证数据（AD）。只读兼容。
+const MAGIC_V1: &[u8; 4] = b"HNG1";
+/// 新格式：把“数据块名称”作为 AEAD 的附加认证数据，换名/互换文件（例如把旧的修复备份
+/// 改名成另一个备份、或把备份当成设备清单）会解密失败，而不是被当成另一份数据读入。
+const MAGIC: &[u8; 4] = b"HNG2";
 
 impl Store {
     pub fn default_dir() -> PathBuf {
@@ -110,14 +114,20 @@ impl Store {
         self.dir.join("state.bin")
     }
 
+    fn existing_key(&self) -> Option<Zeroizing<[u8; 32]>> {
+        let b = Zeroizing::new(std::fs::read(self.key_path()).ok()?);
+        if b.len() != 32 {
+            return None;
+        }
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(&b);
+        Some(k)
+    }
+
     fn key(&self) -> anyhow::Result<Zeroizing<[u8; 32]>> {
         let p = self.key_path();
-        if let Ok(b) = std::fs::read(&p) {
-            if b.len() == 32 {
-                let mut k = Zeroizing::new([0u8; 32]);
-                k.copy_from_slice(&b);
-                return Ok(k);
-            }
+        if let Some(k) = self.existing_key() {
+            return Ok(k);
         }
         let k: Zeroizing<[u8; 32]> = Zeroizing::new(rand::random());
         write_private(&p, &k[..])?;
@@ -125,7 +135,7 @@ impl Store {
     }
 
     pub fn load(&self) -> State {
-        match self.load_encrypted(&self.data_path()) {
+        match self.load_encrypted(&self.data_path(), "state") {
             Some(plain) => serde_json::from_slice(&plain).unwrap_or_default(),
             None => State::default(),
         }
@@ -133,26 +143,41 @@ impl Store {
 
     pub fn save(&self, s: &State) -> anyhow::Result<()> {
         let plain = Zeroizing::new(serde_json::to_vec(s)?);
-        self.save_encrypted(&self.data_path(), &plain)
+        self.save_encrypted(&self.data_path(), "state", &plain)
     }
 
-    fn load_encrypted(&self, path: &Path) -> Option<Zeroizing<Vec<u8>>> {
+    fn load_encrypted(&self, path: &Path, name: &str) -> Option<Zeroizing<Vec<u8>>> {
         let b = std::fs::read(path).ok()?;
-        let k = self.key().ok()?;
-        if b.len() < 4 + 12 + 16 || &b[..4] != MAGIC {
+        if b.len() < 4 + 12 + 16 {
             return None;
         }
+        let aad: &[u8] = match &b[..4] {
+            m if m == MAGIC => name.as_bytes(),
+            m if m == MAGIC_V1 => b"",
+            _ => return None,
+        };
+        // 密钥文件不存在时不能“顺手”生成新密钥（那样只会得到一个解不开的旧文件）。
+        let k = self.existing_key()?;
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&k[..]));
         let nonce = Nonce::from_slice(&b[4..16]);
-        cipher.decrypt(nonce, &b[16..]).ok().map(Zeroizing::new)
+        cipher
+            .decrypt(nonce, Payload { msg: &b[16..], aad })
+            .ok()
+            .map(Zeroizing::new)
     }
 
-    fn save_encrypted(&self, path: &Path, plain: &[u8]) -> anyhow::Result<()> {
+    fn save_encrypted(&self, path: &Path, name: &str, plain: &[u8]) -> anyhow::Result<()> {
         let k = self.key()?;
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&k[..]));
         let nonce_b: [u8; 12] = rand::random();
         let ct = cipher
-            .encrypt(Nonce::from_slice(&nonce_b), plain)
+            .encrypt(
+                Nonce::from_slice(&nonce_b),
+                Payload {
+                    msg: plain,
+                    aad: name.as_bytes(),
+                },
+            )
             .map_err(|_| anyhow::anyhow!("加密失败"))?;
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&nonce_b);
@@ -181,13 +206,13 @@ impl Store {
     /// 加密保存一个命名数据块（与设备清单同一把密钥）。
     pub fn save_blob(&self, name: &str, plain: &[u8]) -> anyhow::Result<()> {
         let p = self.blob_path(name)?;
-        self.save_encrypted(&p, plain)
+        self.save_encrypted(&p, name, plain)
     }
 
     /// 读取并解密一个命名数据块；不存在、密钥已删或被篡改时返回 `None`。
     pub fn load_blob(&self, name: &str) -> Option<Zeroizing<Vec<u8>>> {
         let p = self.blob_path(name).ok()?;
-        self.load_encrypted(&p)
+        self.load_encrypted(&p, name)
     }
 
     /// 列出某前缀的命名数据块（按名称排序）。
@@ -206,13 +231,41 @@ impl Store {
     }
 
     /// 一键清空：先删密钥（使数据不可解密），再删数据。
+    ///
+    /// 密钥删不掉（文件被占用、权限不足）时必须报错，不能告诉用户“已删除”。
     pub fn wipe(&self) -> anyhow::Result<()> {
-        let _ = std::fs::remove_file(self.key_path());
-        let _ = std::fs::remove_file(self.data_path());
-        for n in self.list_blobs("") {
-            if let Ok(p) = self.blob_path(&n) {
-                let _ = std::fs::remove_file(p);
+        let key = self.key_path();
+        if let Err(e) = std::fs::remove_file(&key) {
+            if key.exists() {
+                anyhow::bail!("无法删除密钥文件 {}：{e}", key.display());
             }
+        }
+        let mut failed = vec![];
+        let mut paths = vec![self.data_path()];
+        paths.extend(
+            self.list_blobs("")
+                .iter()
+                .filter_map(|n| self.blob_path(n).ok()),
+        );
+        // 写入中途被打断留下的临时文件（state.bin.tmp 等）。
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            paths.extend(
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.to_string_lossy().ends_with(".bin.tmp")),
+            );
+        }
+        for p in paths {
+            if std::fs::remove_file(&p).is_err() && p.exists() {
+                failed.push(p.display().to_string());
+            }
+        }
+        if !failed.is_empty() {
+            // 密钥已删除，这些文件已无法解密；但仍如实告知。
+            anyhow::bail!(
+                "密钥已删除（数据已无法解密），但以下文件没能删除：{}",
+                failed.join("、")
+            );
         }
         Ok(())
     }
@@ -229,6 +282,9 @@ fn write_private(p: &Path, data: &[u8]) -> anyhow::Result<()> {
             .truncate(true)
             .mode(0o600)
             .open(p)?;
+        // 文件原本就存在时 mode 不生效：显式收紧为仅本人可读写。
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         f.write_all(data)?;
         f.sync_all()?;
         Ok(())
@@ -320,6 +376,78 @@ mod tests {
         assert!(st.load().networks.is_empty());
         assert!(st.load_blob("fixbackup-abc").is_none());
         assert!(st.list_blobs("").is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn blobs_are_bound_to_their_name() {
+        let dir = std::env::temp_dir().join(format!("hng-test-{}", crate::util::random_label(8)));
+        let st = Store::open(&dir).unwrap();
+        st.save_blob("fixbackup-a", b"backup-a").unwrap();
+        st.save_blob("fixbackup-b", b"backup-b").unwrap();
+        // 把 a 的密文复制成 b：必须解密失败，而不是把 a 当成 b 读入。
+        std::fs::copy(dir.join("fixbackup-a.bin"), dir.join("fixbackup-b.bin")).unwrap();
+        assert!(st.load_blob("fixbackup-b").is_none());
+        assert_eq!(&st.load_blob("fixbackup-a").unwrap()[..], b"backup-a");
+        // 篡改任意一个字节
+        let mut raw = std::fs::read(dir.join("fixbackup-a.bin")).unwrap();
+        let n = raw.len() - 1;
+        raw[n] ^= 1;
+        std::fs::write(dir.join("fixbackup-a.bin"), &raw).unwrap();
+        assert!(st.load_blob("fixbackup-a").is_none());
+        // 密钥被删后读取不会偷偷生成新密钥
+        st.save_blob("fixbackup-c", b"c").unwrap();
+        std::fs::remove_file(dir.join("state.key")).unwrap();
+        assert!(st.load_blob("fixbackup-c").is_none());
+        assert!(!dir.join("state.key").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_v1_files_still_readable() {
+        let dir = std::env::temp_dir().join(format!("hng-test-{}", crate::util::random_label(8)));
+        let st = Store::open(&dir).unwrap();
+        let k = st.key().unwrap();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&k[..]));
+        let nonce = [7u8; 12];
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce), &b"{\"networks\":{}}"[..])
+            .unwrap();
+        let mut out = MAGIC_V1.to_vec();
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        std::fs::write(dir.join("state.bin"), out).unwrap();
+        assert!(st.load_encrypted(&dir.join("state.bin"), "state").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hng-test-{}", crate::util::random_label(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("state.bin.tmp");
+        std::fs::write(&tmp, b"x").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let st = Store::open(&dir).unwrap();
+        st.save(&State::default()).unwrap();
+        let m = std::fs::metadata(dir.join("state.bin"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(m & 0o777, 0o600);
+        let m = std::fs::metadata(dir.join("state.key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(m & 0o777, 0o600);
+        std::fs::write(dir.join("fixbackup-x.bin.tmp"), b"x").unwrap();
+        st.wipe().unwrap();
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "wipe 后目录应为空"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
