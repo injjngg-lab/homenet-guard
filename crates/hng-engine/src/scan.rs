@@ -28,7 +28,7 @@ pub enum ScanError {
     NotConfirmed,
     #[error("无法读取本机网络：{0}")]
     Net(String),
-    #[error("{0}")]
+    #[error(transparent)]
     Scope(#[from] crate::scope::ScopeError),
     #[error("本机没有 IPv4 地址，可能没有连接网络")]
     NoIpv4,
