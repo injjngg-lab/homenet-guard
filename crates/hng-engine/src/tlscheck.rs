@@ -3,7 +3,9 @@
 //! 对一组常用站点建立 TLS 连接，拿到证书链后分别用两套根证书校验：
 //! - 内置的独立根证书库（Mozilla，随程序发布，不受本机系统影响）；
 //! - 本机操作系统的根证书库。
+//!
 //! 系统认可而独立库不认可 → 本机被安装了额外的根证书（杀毒软件 HTTPS 扫描、公司管理、抓包工具或恶意软件）；
+//!
 //! 两者都不认可 → 网络路径上有人在伪造证书。
 
 use crate::context::Context;
@@ -136,7 +138,7 @@ pub async fn check_site(
         match tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((site, 443)))
             .await
         {
-            Ok(Ok(mut it)) => it.find(|a| a.is_ipv4()).or_else(|| None),
+            Ok(Ok(mut it)) => it.find(|a| a.is_ipv4()),
             _ => None,
         };
     let Some(addr) = addr else {

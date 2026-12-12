@@ -10,7 +10,7 @@ pub fn now_rfc3339() -> String {
 
 /// 规范化 MAC 为小写、冒号分隔、两位一组。无效返回 None。
 pub fn normalize_mac(s: &str) -> Option<String> {
-    let parts: Vec<&str> = s.trim().split(|c| c == ':' || c == '-').collect();
+    let parts: Vec<&str> = s.trim().split([':', '-']).collect();
     if parts.len() == 6 {
         let mut out = Vec::with_capacity(6);
         for p in parts {
