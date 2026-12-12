@@ -1,6 +1,7 @@
 [package]
 name = "hng-desktop"
-version = "0.1.0"
+version.workspace = true
+rust-version.workspace = true
 description = "HomeNet Guard 家网卫士：家庭网络安全体检（桌面版）"
 edition.workspace = true
 license.workspace = true
