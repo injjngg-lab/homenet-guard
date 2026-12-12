@@ -51,6 +51,7 @@ pub async fn run(
 
     // 1. 发现
     let (mut devices, ssdp) = discovery::discover(&ctx).await;
+    backfill_gateway_mac(&mut ctx.net, &devices);
 
     // 2. 端口扫描
     ctx.progress("扫描端口与服务", 20);
@@ -252,6 +253,17 @@ pub async fn run(
     })
 }
 
+/// 体检开始时系统邻居表里可能还没有网关的条目（刚开机、ARP 缓存已过期），此时读不到网关 MAC。
+/// 发现阶段的主动探测会触发 ARP 解析，这里用解析到的结果回填，否则报告中的“网关 MAC”为空。
+fn backfill_gateway_mac(net: &mut LocalNet, devices: &[Device]) {
+    if net.gateway_mac.is_none() {
+        net.gateway_mac = devices
+            .iter()
+            .find(|d| d.is_gateway)
+            .and_then(|d| d.mac.clone());
+    }
+}
+
 fn ip_key(ip: IpAddr) -> u128 {
     match ip {
         IpAddr::V4(v) => u32::from(v) as u128,
@@ -297,4 +309,51 @@ fn self_check(ctx: &Context) -> Finding {
         .what(format!("本次体检中本软件对外联网 {} 次，全部用于检测（明细见“本软件联网记录”），没有上传你的任何数据；本软件不监听任何网络端口。", log.len()))
         .evidence("所有分析在本机完成；设备清单加密保存在本机用户目录".to_string())
         .evidence(format!("扫描范围限定为本机所在网段 {}", ctx.net.v4.map(|n| n.trunc().to_string()).unwrap_or_default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(gw_mac: Option<&str>) -> LocalNet {
+        LocalNet {
+            iface_name: "eth0".into(),
+            iface_desc: String::new(),
+            v4: Some("192.168.50.10/24".parse().unwrap()),
+            v6: vec![],
+            mac: None,
+            gateway_v4: Some("192.168.50.1".parse().unwrap()),
+            gateway_mac: gw_mac.map(|s| s.to_string()),
+            dns_servers: vec![],
+            has_global_ipv6: false,
+            wan_ip: None,
+            cgnat: None,
+            is_wireless_hint: false,
+        }
+    }
+
+    fn gateway(mac: &str) -> Device {
+        let mut d = Device::new("192.168.50.1".parse().unwrap());
+        d.is_gateway = true;
+        d.mac = Some(mac.into());
+        d
+    }
+
+    #[test]
+    fn gateway_mac_backfilled_from_discovery() {
+        let mut n = net(None);
+        backfill_gateway_mac(&mut n, &[gateway("00:14:78:5a:00:01")]);
+        assert_eq!(n.gateway_mac.as_deref(), Some("00:14:78:5a:00:01"));
+        assert_eq!(
+            n.summary().gateway_mac.as_deref(),
+            Some("00:14:78:5a:00:01")
+        );
+    }
+
+    #[test]
+    fn system_gateway_mac_is_kept() {
+        let mut n = net(Some("00:14:78:5a:00:01"));
+        backfill_gateway_mac(&mut n, &[gateway("aa:bb:cc:dd:ee:ff")]);
+        assert_eq!(n.gateway_mac.as_deref(), Some("00:14:78:5a:00:01"));
+    }
 }
