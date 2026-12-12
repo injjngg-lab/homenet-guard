@@ -1,7 +1,8 @@
 # 在隔离测试网里运行真实的 hng 体检、数据清除，以及本机 DNS 一键修复（只作用于测试网卡）+ 回滚。
-#   pwsh win-lan-scan.ps1 -Hng <hng.exe>
-param([Parameter(Mandatory)] [string]$Hng)
+#   pwsh win-lan-scan.ps1 -Hng <hng.exe> [-DnsTestExe <windows_local_dns 测试程序>]
+param([Parameter(Mandatory)] [string]$Hng, [string]$DnsTestExe = '')
 . "$PSScriptRoot/lib.ps1"
+. "$PSScriptRoot/win-lan-mocks.ps1"
 
 $Hng = (Resolve-Path $Hng).Path
 $Net = '192.168.77'
@@ -22,6 +23,7 @@ $mainIf = (Find-NetRoute -RemoteIPAddress 1.1.1.1 | Select-Object -First 1).Inte
 $mainDnsBefore = (Get-DnsClientServerAddress -InterfaceIndex $mainIf -AddressFamily IPv4).ServerAddresses -join ','
 Summary "- runner's real NIC: ifIndex $mainIf, DNS $mainDnsBefore (must stay unchanged)"
 Block "arp -a (raw output parsed by netinfo::read_neighbors)" ((& arp -a) -join "`n")
+if (-not (Start-LanMocks)) { Fail "mock devices not reachable: scan results below will be incomplete" }
 
 Section "test LAN scan: hng scan --yes-this-is-my-network --no-internet"
 $json = Join-Path $out 'lan.json'
@@ -84,11 +86,18 @@ function LanDns { (Get-ItemProperty -Path $regKey -Name NameServer -ErrorAction 
 Summary "- before: registry NameServer='$(LanDns)'"
 Check ((LanDns) -eq "$Net.20") "test adapter DNS before fix is $Net.20"
 $fixJson = Join-Path $out 'fix.json'
+$repObj = Get-Content $json -Raw -Encoding utf8 | ConvertFrom-Json
+$hasGw = [bool]$repObj.network.gateway_ip
 # 先拒绝：不确认（输入 n）时不得做任何修改
 $r = Run $Hng @('fix', '--report', $json, '--apply', 'local-dns-auto', '--no-internet', '--data-dir', $dd) -stdin "n`n" -timeoutSec 120
 Check ($r.Code -ne 0 -and (LanDns) -eq "$Net.20") "answering 'n' changes nothing (exit $($r.Code), DNS '$(LanDns)')"
 $r = Run $Hng @('fix', '--report', $json, '--apply', 'local-dns-auto', '--no-internet', '--data-dir', $dd, '--json-out', $fixJson) -stdin "y`ny`ny`n" -timeoutSec 300
 Block "hng fix --apply local-dns-auto (stdout+stderr)" ($r.Out + "`n" + $r.Err)
+if (-not $hasGw) {
+    # 没有网关时引擎拒绝修复（修改前必须能确认网关在本网段内并可达），这是正确的安全行为。
+    Check ($r.Code -ne 0 -and $r.Err -match '网关' -and (LanDns) -eq "$Net.20") "without a gateway the fix is refused before any change: $($r.Err.Trim())"
+    Note "this lab has no reachable gateway (Windows rewrites a local next hop), so the CLI apply/rollback flow stops at its safety pre-check; the netsh apply/restore code is exercised by the windows_local_dns integration test below"
+} else {
 Check ($r.Code -eq 0) "fix --apply exit code $($r.Code)"
 $after = LanDns
 Summary "- after apply: registry NameServer='$after'"
@@ -114,10 +123,24 @@ if ($res) {
 } else {
     Fail "no fix result JSON written"
 }
+}
 # 无论如何恢复测试网卡的 DNS
 if ((LanDns) -ne "$Net.20") { Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses "$Net.20" }
 $mainDnsAfter = (Get-DnsClientServerAddress -InterfaceIndex $mainIf -AddressFamily IPv4).ServerAddresses -join ','
 Check ($mainDnsAfter -eq $mainDnsBefore) "runner's real NIC DNS unchanged ($mainDnsAfter)"
+
+if ($DnsTestExe) {
+    Section "Windows local DNS fix: netsh apply/restore on the test adapter (integration test)"
+    $env:HNG_LAN_DNS_TEST = $env:HNG_LAN_NAME
+    $r = Run $DnsTestExe @('--ignored', '--nocapture', '--test-threads=1') -timeoutSec 300
+    Remove-Item Env:HNG_LAN_DNS_TEST
+    Block "windows_local_dns test output" ($r.Out + "`n" + $r.Err)
+    Check ($r.Code -eq 0 -and $r.Out -match 'test result: ok. 1 passed') "netsh: automatic -> restore -> trusted (223.5.5.5, 119.29.29.29) -> restore on '$env:HNG_LAN_NAME' (exit $($r.Code))"
+    Check ((LanDns) -eq "$Net.20") "test adapter DNS back to $Net.20 after the integration test (now '$(LanDns)')"
+    if ((LanDns) -ne "$Net.20") { Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses "$Net.20" }
+    $mainDnsAfter = (Get-DnsClientServerAddress -InterfaceIndex $mainIf -AddressFamily IPv4).ServerAddresses -join ','
+    Check ($mainDnsAfter -eq $mainDnsBefore) "runner's real NIC DNS still unchanged ($mainDnsAfter)"
+}
 
 Section "wipe"
 $r = Run $Hng @('wipe', '--data-dir', $dd)
@@ -125,4 +148,5 @@ Check ($r.Code -eq 0) "hng wipe exit code $($r.Code)"
 $left = @(Get-ChildItem -Path $dd -Force -ErrorAction SilentlyContinue)
 Check (-not (Test-Path (Join-Path $dd 'state.key'))) "state.key deleted"
 Check ($left.Count -eq 0) "data dir empty after wipe (left: $(($left | ForEach-Object Name) -join ', '))"
+Stop-LanMocks
 Finish

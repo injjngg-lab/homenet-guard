@@ -58,85 +58,62 @@ public static class HngDevInst {
 }
 '@
 
-$before = @(Get-NetAdapter -IncludeHidden | Where-Object InterfaceDescription -like '*KM-TEST*')
-if ($before.Count -eq 0) {
+# 新建一块 KM-TEST 环回网卡并改名，返回 NetAdapter。
+function New-LoopbackAdapter([string]$newName) {
+    $known = @(Get-NetAdapter -IncludeHidden | ForEach-Object ifIndex)
     try {
         $reboot = [HngDevInst]::Install($inf, '*MSLOOP')
         Pass "loopback device created via SetupAPI (reboot needed: $reboot)"
     } catch {
         Fail "SetupAPI install failed: $($_.Exception.Message)"
-        Finish
+        return $null
     }
+    $a = $null
+    for ($i = 0; $i -lt 30 -and -not $a; $i++) {
+        $a = Get-NetAdapter | Where-Object { $_.InterfaceDescription -like '*KM-TEST*' -and $_.ifIndex -notin $known } | Select-Object -First 1
+        if (-not $a) { Start-Sleep 1 }
+    }
+    if (-not $a) { Fail "new KM-TEST adapter did not appear"; return $null }
+    Rename-NetAdapter -Name $a.Name -NewName $newName
+    for ($i = 0; $i -lt 20 -and (Get-NetAdapter -Name $newName).Status -ne 'Up'; $i++) { Start-Sleep 1 }
+    $a = Get-NetAdapter -Name $newName
+    Check ($a.Status -eq 'Up') "adapter '$newName' is Up ($($a.InterfaceDescription), ifIndex $($a.ifIndex), MAC $($a.MacAddress))"
+    Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -Dhcp Disabled -InterfaceMetric 9000
+    Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+    return $a
 }
-$a = $null
-for ($i = 0; $i -lt 30 -and -not $a; $i++) {
-    $a = Get-NetAdapter | Where-Object InterfaceDescription -like '*KM-TEST*' | Select-Object -First 1
-    if (-not $a) { Start-Sleep 1 }
-}
-Check ($null -ne $a) "KM-TEST adapter visible: $($a.Name) / $($a.InterfaceDescription) / ifIndex $($a.ifIndex)"
+
+$a = New-LoopbackAdapter $Name
 if (-not $a) { Finish }
-if ($a.Name -ne $Name) { Rename-NetAdapter -Name $a.Name -NewName $Name; $a = Get-NetAdapter -Name $Name }
 $idx = $a.ifIndex
-for ($i = 0; $i -lt 20 -and (Get-NetAdapter -Name $Name).Status -ne 'Up'; $i++) { Start-Sleep 1 }
-Check ((Get-NetAdapter -Name $Name).Status -eq 'Up') "adapter '$Name' is Up (MAC $($a.MacAddress))"
 
 Section "test LAN: addresses, gateway, DNS"
-Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -Dhcp Disabled -InterfaceMetric 9000
-Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
 New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.10" -PrefixLength 24 | Out-Null
-# 先加默认路由（此时 .1 还不是本机地址，Windows 会保留下一跳 .1），再把 .1 加到本机。
-# 如果先加地址，Windows 会把“下一跳是本机地址”的路由改写成在链路上（下一跳 0.0.0.0）。
+# 默认网关：Windows 会把“下一跳是本机地址”的路由改写成在链路上（下一跳 0.0.0.0，报告里网关为空）。
+# 尝试：先加路由（此时 .1 还不存在），再把 .1 放到另一块环回网卡“HNG Test Router”上。
 try {
     New-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -NextHop "$Net.1" -RouteMetric 9000 -PolicyStore ActiveStore | Out-Null
-    Pass "high-metric default route via $Net.1 on the test adapter (so Windows reports a gateway)"
+    Pass "high-metric default route via $Net.1 on the test adapter"
 } catch {
     Fail "could not add gateway route: $($_.Exception.Message)"
 }
-New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.1" -PrefixLength 24 -SkipAsSource $true | Out-Null
+$r = New-LoopbackAdapter 'HNG Test Router'
+if ($r) {
+    New-NetIPAddress -InterfaceIndex $r.ifIndex -IPAddress "$Net.1" -PrefixLength 32 -SkipAsSource $true | Out-Null
+    "HNG_LAN_ROUTER_IFINDEX=$($r.ifIndex)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+} else {
+    New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.1" -PrefixLength 24 -SkipAsSource $true | Out-Null
+}
 New-NetIPAddress -InterfaceIndex $idx -IPAddress "$Net.20" -PrefixLength 24 -SkipAsSource $true | Out-Null
+Start-Sleep 3
 $gwNow = (Get-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue).NextHop
-if ($gwNow -ne "$Net.1") { Note "Windows rewrote the test adapter's default route next hop to '$gwNow' (local next hop); gateway-dependent checks will be limited" }
+if ($gwNow -ne "$Net.1") { Note "Windows rewrote the test adapter's default-route next hop to '$gwNow' because $Net.1 is a local address; the engine will see no gateway (gateway-dependent checks and the one-click-fix pre-check cannot run in this lab)" }
 else { Pass "test adapter default gateway is $Net.1" }
 # 本机 DNS 指向“摄像头”（局域网里的非路由器设备，且会劫持 NXDOMAIN）→ 期望 DNS-001/DNS-002 黄，一键修复计划含 local-dns-auto。
 Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses "$Net.20"
 Start-Sleep 3
 Block "Get-NetIPConfiguration '$Name'" ((Get-NetIPConfiguration -InterfaceIndex $idx -Detailed | Out-String))
 Block "IPv4 routes on '$Name'" ((Get-NetRoute -InterfaceIndex $idx -AddressFamily IPv4 | Format-Table -AutoSize | Out-String))
-
-Section "test LAN: mock home devices"
-# runner 上可能有服务占着 0.0.0.0:80 等端口（IIS/HTTP.sys），会导致模拟服务无法绑定到测试地址。
-$busy = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -in 23, 53, 80, 554, 6379 }
-foreach ($b in $busy) {
-    $pn = (Get-Process -Id $b.OwningProcess -ErrorAction SilentlyContinue).ProcessName
-    Summary "- port $($b.LocalPort) already listening on $($b.LocalAddress) by pid $($b.OwningProcess) ($pn)"
-}
-if ($busy | Where-Object { $_.LocalPort -eq 80 -and $_.OwningProcess -eq 4 }) {
-    foreach ($svc in 'W3SVC', 'WAS') {
-        if (Get-Service $svc -ErrorAction SilentlyContinue) { Stop-Service $svc -Force -ErrorAction SilentlyContinue; Summary "- stopped service $svc (HTTP.sys owner of port 80)" }
-    }
-    Block "netsh http show servicestate (port 80 owners)" ((& netsh http show servicestate view=requestq) -join "`n") 4000
-}
-$ready = Join-Path $env:RUNNER_TEMP 'winlan.ready'
-Remove-Item $ready -ErrorAction SilentlyContinue
-$py = (Get-Command python).Source
-$svcLog = Join-Path $env:RUNNER_TEMP 'winlan-services.log'
-$proc = Start-Process -FilePath $py -ArgumentList @("`"$PSScriptRoot\winlan_services.py`"", '--router', "$Net.1", '--camera', "$Net.20", '--ready', "`"$ready`"") `
-    -RedirectStandardError $svcLog -RedirectStandardOutput "$svcLog.out" -PassThru -WindowStyle Hidden
-for ($i = 0; $i -lt 50 -and -not (Test-Path $ready); $i++) { Start-Sleep -Milliseconds 200 }
-Check (Test-Path $ready) "mock services ready (pid $($proc.Id))"
-Block "mock services log" (Get-Content $svcLog -Raw -ErrorAction SilentlyContinue)
-if (Test-Path $ready) {
-    $st = Get-Content $ready -Raw | ConvertFrom-Json
-    Check ($st.failed.Count -eq 0) "all mock services bound: $($st.failed -join '; ')"
-} else {
-    $proc.Refresh()
-    Summary "- mock services process exited: $($proc.HasExited)"
-}
-foreach ($t in @(@("$Net.1", 80), @("$Net.1", 23), @("$Net.20", 23), @("$Net.20", 554), @("$Net.20", 6379))) {
-    $c = [System.Net.Sockets.TcpClient]::new()
-    try { $c.Connect($t[0], $t[1]); $ok = $c.Connected } catch { $ok = $false } finally { $c.Dispose() }
-    Check $ok "mock service reachable at $($t[0]):$($t[1])"
-}
 
 Section "test LAN: make it the engine's default interface"
 $route = $null
@@ -157,6 +134,5 @@ Summary "- real internet traffic still uses ifIndex $($real.InterfaceIndex) / so
 Check ($real.InterfaceIndex -ne $idx) "internet traffic does not go through the test adapter"
 
 "HNG_LAN_IFINDEX=$idx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-"HNG_LAN_PID=$($proc.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 "HNG_LAN_NAME=$Name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 Finish
