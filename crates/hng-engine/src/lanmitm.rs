@@ -151,8 +151,10 @@ pub fn parse_offer(b: &[u8], xid: u32, from: Ipv4Addr) -> Option<Offer> {
         let len = b[i + 1] as usize;
         let v = b.get(i + 2..i + 2 + len)?;
         let ips = |v: &[u8]| {
-            v.chunks_exact(4)
-                .map(|c| Ipv4Addr::new(c[0], c[1], c[2], c[3]))
+            v.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| Ipv4Addr::from(*c))
                 .collect::<Vec<_>>()
         };
         match code {
