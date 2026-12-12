@@ -30,9 +30,10 @@ impl LocalNet {
             .map_err(|e| anyhow::anyhow!("无法确定默认网卡：{e}"))?;
         let v4 = iface.ipv4.iter().find(|n| !n.addr().is_loopback()).cloned();
         let gw = iface.gateway.clone();
-        let gateway_v4 = gw.as_ref().and_then(|g| g.ipv4.first().cloned());
+        let gateway_v4 = gw.as_ref().and_then(|g| usable_gateway(&g.ipv4));
         let gateway_mac = gw
             .as_ref()
+            .filter(|_| gateway_v4.is_some())
             .map(|g| g.mac_addr.to_string())
             .and_then(|m| normalize_mac(&m));
         let name_l = format!(
@@ -95,6 +96,17 @@ impl LocalNet {
             cgnat: self.cgnat,
         }
     }
+}
+
+/// 从系统报告的网关地址里挑出真正可用的一个。
+///
+/// Windows 上默认路由是“在链路上”（下一跳 0.0.0.0，例如部分 PPPoE/VPN 拨号或下一跳就是本机地址）时，
+/// 系统会把 0.0.0.0 报告为网关；它不是一台设备，不能当作路由器去探测或做修复前自检。
+pub fn usable_gateway(candidates: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    candidates
+        .iter()
+        .copied()
+        .find(|g| !g.is_unspecified() && !g.is_broadcast() && !g.is_multicast() && !g.is_loopback())
 }
 
 /// 读取系统邻居表（ARP 缓存）：IP → MAC。只返回已解析的单播条目。
@@ -170,6 +182,17 @@ mod tests {
         let m = parse_neighbors(t);
         assert_eq!(m.len(), 1);
         assert_eq!(m[&"192.168.1.1".parse().unwrap()], "48:7d:2e:aa:bb:cc");
+    }
+
+    #[test]
+    fn unspecified_gateway_is_ignored() {
+        let z = Ipv4Addr::UNSPECIFIED;
+        let gw: Ipv4Addr = "192.168.1.1".parse().unwrap();
+        assert_eq!(usable_gateway(&[z]), None);
+        assert_eq!(usable_gateway(&[z, gw]), Some(gw));
+        assert_eq!(usable_gateway(&[Ipv4Addr::BROADCAST]), None);
+        assert_eq!(usable_gateway(&[]), None);
+        assert_eq!(usable_gateway(&[gw]), Some(gw));
     }
 
     #[test]
