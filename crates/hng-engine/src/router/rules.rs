@@ -12,6 +12,8 @@ use std::net::IpAddr;
 const UNVERIFIED_NOTE: &str = "适配器依据公开开源实现编写，尚未在真机上验证";
 
 /// 常见公共/运营商 DNS（命中即视为正常）。
+const MAX_FORWARD_LINES: usize = 64;
+
 fn is_known_public_dns(ip: IpAddr) -> bool {
     let s = ip.to_string();
     matches!(
@@ -204,7 +206,16 @@ pub fn evaluate(
             {
                 risky += 1;
             }
-            lines.push(line);
+            // 规则列表来自设备：证据最多列 64 条，其余只计数。
+            if lines.len() < MAX_FORWARD_LINES {
+                lines.push(line);
+            }
+        }
+        if enabled.len() > MAX_FORWARD_LINES {
+            lines.push(format!(
+                "……另有 {} 条未列出",
+                enabled.len() - MAX_FORWARD_LINES
+            ));
         }
         if !enabled.is_empty() {
             let sev = if risky > 0 {

@@ -444,14 +444,29 @@ fn describe_forward(r: &PortForward) -> String {
 }
 
 /// 解析 RT-FWD 证据行（格式见 `router::rules`：`{proto} {ext}→{client}:{port}（{name}）`）。
+///
+/// 证据行里的每个字段都由路由器返回（不可信）。字段里如果含有分隔符，一行文字可以有多种拆法，
+/// 恶意设备可以借此让“删除端口转发”指向另一条规则。所以只接受能唯一拆分的行：
+/// 协议/外网端口/内网地址/内网端口里不能有空格、`→`、`（`、`）`、`:`，名称里不能有全角括号，
+/// 任何字段都不能有控制字符；拆不唯一的行不生成自动修复项（仍会显示在报告里，可手动处理）。
 fn parse_forward_line(line: &str) -> Option<PortForward> {
+    if line.chars().any(|c| c.is_control()) {
+        return None;
+    }
     let (proto, rest) = line.split_once(' ')?;
     let (ext, rest) = rest.split_once('→')?;
-    let (client, rest) = rest.split_once(':')?;
-    let (port, name) = match rest.split_once('（') {
-        Some((p, n)) => (p, n.trim_end_matches('）')),
+    let (client_port, name) = match rest.split_once('（') {
+        Some((cp, n)) => (cp, n.strip_suffix('）')?),
         None => (rest, ""),
     };
+    let (client, port) = client_port.split_once(':')?;
+    let field_ok = |s: &str| {
+        !s.chars()
+            .any(|c| matches!(c, ' ' | '→' | '（' | '）' | ':'))
+    };
+    if ![proto, ext, client, port].into_iter().all(field_ok) || name.contains(['（', '）']) {
+        return None;
+    }
     let opt = |s: &str| {
         let s = s.trim();
         (!s.is_empty()).then(|| s.to_string())
@@ -625,6 +640,52 @@ pub(crate) mod tests {
         assert_eq!(r.internal_port.as_deref(), Some("80"));
         assert_eq!(r.name.as_deref(), Some("camera"));
         assert!(parse_forward_line("garbage").is_none());
+        assert_eq!(
+            parse_forward_line("UDP 1000-2000→192.168.1.5:1000-2000（）")
+                .unwrap()
+                .name,
+            None
+        );
+    }
+
+    #[test]
+    fn ambiguous_forward_lines_are_not_planned() {
+        // 模糊测试发现：设备返回的协议字段带空格（"TCP 80"）时，证据行会被拆成另一条规则，
+        // 自动修复就会去删一条设备上并不存在（或别的）规则。
+        for line in [
+            "TCP 80 1→192.168.1.2:80（x）",
+            "TCP 1→2→192.168.1.2:80（x）",
+            "TCP 80→192.168.1.2:80:90（x）",
+            "TCP 80→::1:80（x）",
+            "TCP 80→192.168.1.2（y:80（x）",
+            "TCP 80→192.168.1.2:80（a（b）",
+            "TCP 80→192.168.1.2:80（a））",
+            "TCP\u{1} 80→192.168.1.2:80（a）",
+        ] {
+            assert!(parse_forward_line(line).is_none(), "{line}");
+        }
+    }
+
+    proptest::proptest! {
+        /// 任意（设备可控的）字段经 rules 生成证据行后，只要能被解析，解析结果就必须与原规则一致。
+        #[test]
+        fn forward_line_roundtrip_never_misleads(
+            proto in "[ A-Z:→（）\u{1}]{0,4}",
+            ext in "[ 0-9:→（）-]{0,4}",
+            client in "[ 0-9.:→（）a-f]{0,6}",
+            port in "[ 0-9:→（）]{0,4}",
+            name in "[ a-z:→（）]{0,4}",
+        ) {
+            let line = format!("{proto} {ext}→{client}:{port}（{name}）");
+            if let Some(r) = parse_forward_line(&line) {
+                let n = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+                proptest::prop_assert_eq!(r.proto, n(&proto));
+                proptest::prop_assert_eq!(r.external_port, n(&ext));
+                proptest::prop_assert_eq!(r.internal_client, n(&client));
+                proptest::prop_assert_eq!(r.internal_port, n(&port));
+                proptest::prop_assert_eq!(r.name, n(&name));
+            }
+        }
     }
 
     #[test]
