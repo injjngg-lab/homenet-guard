@@ -147,16 +147,45 @@ pub async fn scan_host(
         }
     }
     open.sort_unstable();
+    let (to_probe, rest) = split_probe_set(&open);
     // 服务探测：每台设备串行进行少量并发，避免压垮低端设备。
     let sem = Arc::new(Semaphore::new(4));
-    let futs = open.iter().map(|&p| {
+    let futs = to_probe.iter().map(|&p| {
         let sem = sem.clone();
         async move {
             let _s = sem.acquire().await.ok();
             probe(SocketAddr::new(ip, p)).await
         }
     });
-    futures::future::join_all(futs).await
+    let mut out = futures::future::join_all(futs).await;
+    out.extend(rest.into_iter().map(|port| OpenPort {
+        port,
+        proto: "tcp".into(),
+        service: guess_service(port).into(),
+        banner: None,
+        tags: vec![],
+        detail: None,
+    }));
+    out.sort_by_key(|p| p.port);
+    out
+}
+
+/// 每台设备最多做服务探测的端口数。
+///
+/// 每个端口的探测要几秒（等欢迎信息、HTTP/TLS 请求）。恶意设备（或“端口欺骗”蜜罐）可以让
+/// 所有端口都显示开放：深度扫描时 65535 个端口 × 数秒 ÷ 4 路并发 ≈ 一整天，体检永远结束不了。
+/// 超过上限时优先探测常见端口，其余只按端口号猜服务、不连接。
+pub(crate) const MAX_PROBED_PORTS: usize = 256;
+
+pub(crate) fn split_probe_set(open: &[u16]) -> (Vec<u16>, Vec<u16>) {
+    if open.len() <= MAX_PROBED_PORTS {
+        return (open.to_vec(), vec![]);
+    }
+    let (mut common, mut other): (Vec<u16>, Vec<u16>) =
+        open.iter().partition(|p| COMMON_PORTS.contains(p));
+    common.append(&mut other);
+    let rest = common.split_off(MAX_PROBED_PORTS);
+    (common, rest)
 }
 
 /// 对一个开放端口做服务探测。
@@ -623,6 +652,17 @@ mod tests {
         let got = read_banner(addr, Duration::from_millis(500)).await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(got.len() <= 4096 + 2048);
+    }
+
+    #[test]
+    fn probe_set_is_capped_and_prefers_common_ports() {
+        let all: Vec<u16> = (1..=65535).collect();
+        let (probe, rest) = split_probe_set(&all);
+        assert_eq!(probe.len(), MAX_PROBED_PORTS);
+        assert_eq!(probe.len() + rest.len(), all.len());
+        assert!(probe.contains(&80) && probe.contains(&23) && probe.contains(&554));
+        let few = [22u16, 80, 40000];
+        assert_eq!(split_probe_set(&few), (few.to_vec(), vec![]));
     }
 
     #[test]
