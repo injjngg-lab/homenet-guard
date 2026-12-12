@@ -44,10 +44,12 @@ struct ControlPoint {
 }
 
 /// 从描述文件中找 WANIPConnection / WANPPPConnection 的 controlURL。
-fn find_control(desc: &str, base: &url::Url) -> Vec<(String, String)> {
-    let re = regex::Regex::new(r"(?s)<(?:\w+:)?service>(.*?)</(?:\w+:)?service>").unwrap();
+pub(crate) fn find_control(desc: &str, base: &url::Url) -> Vec<(String, String)> {
+    static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?s)<(?:\w+:)?service>(.*?)</(?:\w+:)?service>").unwrap()
+    });
     let mut out = vec![];
-    for c in re.captures_iter(desc) {
+    for c in RE.captures_iter(desc) {
         let block = &c[1];
         let Some(st) = xml_tag(block, "serviceType") else {
             continue;
@@ -244,6 +246,37 @@ async fn natpmp_external(gw: Ipv4Addr) -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn xml_extraction_is_linear_on_hostile_input() {
+        // 描述文件上限 128 KB、SOAP 应答 64 KB。构造对朴素回溯匹配最不利的输入：
+        // 大量未闭合的开始标签 / 只有开始没有结束的 service 块。Rust regex 保证线性时间，
+        // 这里确认在上限大小的输入上确实很快（调试构建下也在 1 秒级）。
+        let cases = [
+            "<service>".repeat(128 * 1024 / 9),
+            "<serviceType a=".repeat(128 * 1024 / 15),
+            format!("<friendlyName {}", " x".repeat(64 * 1024)),
+            format!(
+                "<service>{}",
+                "<serviceType>WANIPConnection</serviceType><controlURL>/c".repeat(2000)
+            ),
+            "<s:service><s:service></s:service>".repeat(4000),
+        ];
+        let base = url::Url::parse("http://192.168.1.1/").unwrap();
+        for c in &cases {
+            let t = std::time::Instant::now();
+            let _ = find_control(c, &base);
+            for tag in ["friendlyName", "serviceType", "controlURL", "URLBase"] {
+                let _ = xml_tag(c, tag);
+            }
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(5),
+                "{:?} 用时 {:?}",
+                &c[..40],
+                t.elapsed()
+            );
+        }
+    }
+
     #[test]
     fn control_url() {
         let d = r#"<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/l3f</controlURL></service></serviceList>

@@ -1,0 +1,363 @@
+# HomeNet Guard 真机冒烟测试（GitHub 托管的 Windows / macOS runner）。
+#
+# 在交给用户之前，证明安装包和程序真的能用：
+# - Windows：构建 NSIS + MSI 安装包与 hng.exe → 静默安装/卸载（分别测试）→ 命令行冒烟 →
+#   桌面版启动 + 截图 → 用 KM-TEST 环回网卡搭一个与外界隔离的测试局域网，在里面跑真实体检、
+#   本机 DNS 一键修复（只作用于测试网卡）+ 回滚 → WebDriver 驱动界面。
+# - macOS：构建 .app/.dmg 与 hng → 命令行冒烟 → 挂载 dmg → 启动程序 + 截图。
+# - 两个平台都跑 cargo test --workspace（ci.yml 只在 main / PR 上跑）。
+#
+# 安全：绝不主动扫描 GitHub/Azure 的基础设施。只有在预先判断“引擎的安全边界一定会拒绝”
+# （runner 网段不是私有网段或大于 /22）时，才在真实网络上运行一次确认过的体检，并期望被拒绝；
+# 真正的扫描只发生在本机环回网卡上的 192.168.77.0/24。
+#
+# 结果写在每个步骤的摘要（Step Summary）和注解里；截图、报告、安装包作为构建产物上传。
+# 第三方 Action 均固定到提交 SHA（与 ci.yml / release.yml 相同的版本）。
+name: Smoke
+
+on:
+  push:
+    branches: ["test/**"]
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: "同时运行 macOS 任务（macOS runner 按 10 倍计费）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  checks: write   # 只用于把冒烟测试结果发布成 check run（post-report.sh）
+
+concurrency:
+  group: smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  TAURI_DIR: apps/desktop/src-tauri
+  PYTHONUTF8: 1          # Windows 上 Python 输出中文不因控制台代码页报错
+
+jobs:
+  # ---------------------------------------------------------------- 单元测试
+  test:
+    name: cargo test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.macos) || contains(github.event.head_commit.message, '[macos]')) && '["windows-latest","macos-latest"]' || '["windows-latest"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: smoke-test
+      - name: cargo test --workspace
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked 2>&1 | tee test.log
+          {
+            echo "### cargo test --workspace ($RUNNER_OS)"
+            echo '```'
+            grep -E '^test result:|Running |FAILED|panicked' test.log
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY" >> "$RUNNER_TEMP/smoke-report.md"
+      - name: desktop UI render test (node)
+        shell: bash
+        run: |
+          node apps/desktop/tests/render.test.js && echo "- PASS: node apps/desktop/tests/render.test.js" >> "$RUNNER_TEMP/smoke-report.md" \
+            || { echo "- **FAIL**: node render test" >> "$RUNNER_TEMP/smoke-report.md"; exit 1; }
+      - name: Publish smoke report
+        if: ${{ always() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/smoke/post-report.sh "smoke report: cargo test ${{ matrix.os }}"
+
+  # ---------------------------------------------------------------- Windows：构建
+  # 构建单独成一个任务：它成功时 rust-cache 才会保存缓存，后面测试失败也不影响下次构建速度。
+  windows-build:
+    name: Windows build (installers + hng.exe)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: smoke-windows
+          workspaces: |
+            . -> target
+
+      # tauri-cli 有官方预编译包（cargo-binstall 元数据），比 cargo install 快二十多分钟。
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: tauri-cli
+
+      - name: Build hng.exe (release)
+        run: cargo build --release --locked -p hng-cli
+
+      - name: Build desktop installers (nsis + msi, unsigned)
+        working-directory: ${{ env.TAURI_DIR }}
+        run: cargo tauri build --ci --bundles nsis,msi
+
+      # 本机 DNS 修复的真机集成测试（默认忽略，测试任务在隔离测试网卡上运行它）
+      - name: Build windows_local_dns integration test
+        shell: pwsh
+        run: |
+          $j = cargo test --locked -p hng-engine --test windows_local_dns --no-run --message-format=json | ConvertFrom-Json -ErrorAction SilentlyContinue
+          $exe = ($j | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | Select-Object -Last 1).executable
+          New-Item -ItemType Directory -Force tools | Out-Null
+          Copy-Item $exe tools/windows_local_dns.exe
+
+      - name: Collect build outputs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/bundle/nsis/*-setup.exe, target/release/bundle/msi/*.msi, target/release/hng.exe dist/
+          $lines = Get-ChildItem dist, tools | ForEach-Object {
+            "{0,10:N1} MB  {1}  {2}" -f ($_.Length / 1MB), (Get-FileHash $_.FullName -Algorithm SHA256).Hash.Substring(0, 16), $_.Name
+          }
+          $lines | Out-Host
+          $rep = Join-Path $env:RUNNER_TEMP 'smoke-report.md'
+          "### Windows build outputs", '```', $lines, '```' | ForEach-Object { $_ } | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append | Add-Content -Path $rep -Encoding utf8
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-windows-installers-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-windows-tools-${{ github.sha }}
+          path: tools/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Publish smoke report
+        if: ${{ always() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/smoke/post-report.sh "smoke report: windows build"
+
+  # ---------------------------------------------------------------- Windows：测试
+  windows:
+    name: Windows installers + app smoke
+    needs: windows-build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: smoke-windows-installers-${{ github.sha }}
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: smoke-windows-tools-${{ github.sha }}
+          path: tools
+
+      - name: Locate build outputs
+        id: collect
+        shell: pwsh
+        run: |
+          $nsis = Get-ChildItem dist/*-setup.exe | Select-Object -First 1
+          $msi = Get-ChildItem dist/*.msi | Select-Object -First 1
+          "HNG_NSIS=$($nsis.FullName)" >> $env:GITHUB_ENV
+          "HNG_MSI=$($msi.FullName)" >> $env:GITHUB_ENV
+          "HNG_EXE=$((Resolve-Path dist/hng.exe).Path)" >> $env:GITHUB_ENV
+          if (-not ($nsis -and $msi)) { exit 1 }
+
+      - name: CLI smoke (help, refusals, fix --list, wipe, real-network scope refusal)
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/cli-smoke.ps1 -Hng $env:HNG_EXE -RealNetScan
+
+      - name: NSIS silent install / verify / uninstall
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/win-install.ps1 -Kind nsis -Installer $env:HNG_NSIS
+
+      - name: MSI silent install / verify / uninstall
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/win-install.ps1 -Kind msi -Installer $env:HNG_MSI
+
+      - name: Install NSIS build for GUI tests
+        id: guiinstall
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/win-install.ps1 -Kind nsis -Installer $env:HNG_NSIS -KeepInstalled
+
+      - name: GUI smoke (launch installed app, stay alive 15 s, screenshot)
+        if: ${{ !cancelled() && env.HNG_INSTALLED_EXE != '' }}
+        shell: pwsh
+        run: ./.github/smoke/win-gui.ps1 -Exe $env:HNG_INSTALLED_EXE -Shot "$env:RUNNER_TEMP/evidence/app-launch.png"
+
+      - name: Isolated test LAN (KM-TEST loopback, 192.168.77.0/24)
+        id: lan
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/win-lan-setup.ps1
+
+      - name: Real scan + DNS one-click fix/rollback + wipe in the test LAN
+        if: ${{ !cancelled() && env.HNG_LAN_IFINDEX != '' }}
+        shell: pwsh
+        run: ./.github/smoke/win-lan-scan.ps1 -Hng $env:HNG_EXE -DnsTestExe (Resolve-Path tools/windows_local_dns.exe).Path
+
+      - name: WebDriver UI test (msedgedriver attached to WebView2, GUI scan in test LAN)
+        if: ${{ !cancelled() && env.HNG_INSTALLED_EXE != '' }}
+        shell: pwsh
+        run: |
+          . ./.github/smoke/lib.ps1
+          Section "WebDriver setup"
+          $wv = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}').pv
+          $drv = Join-Path "$env:EDGEWEBDRIVER" 'msedgedriver.exe'
+          $dv = if ($env:EDGEWEBDRIVER -and (Test-Path $drv)) { (& $drv --version) } else { 'missing' }
+          Summary "- WebView2 runtime $wv; preinstalled msedgedriver: $dv"
+          if (-not ($dv -match [regex]::Escape(($wv -split '\.')[0] + '.'))) {
+            $zip = Join-Path $env:RUNNER_TEMP 'edgedriver.zip'
+            $dir = Join-Path $env:RUNNER_TEMP 'edgedriver'
+            Invoke-WebRequest "https://msedgedriver.microsoft.com/$wv/edgedriver_win64.zip" -OutFile $zip
+            Expand-Archive $zip -DestinationPath $dir -Force
+            $drv = Join-Path $dir 'msedgedriver.exe'
+            Summary "- downloaded matching msedgedriver: $(& $drv --version)"
+          }
+          New-Item -ItemType Directory -Force -Path 'C:\hng-export', "$env:RUNNER_TEMP/evidence" | Out-Null
+          # 仅测试期间：通过 WebView2 策略为本程序打开远程调试端口（应用自己的浏览器参数会覆盖环境变量）。
+          $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Path $pol -Force | Out-Null
+          Set-ItemProperty -Path $pol -Name (Split-Path $env:HNG_INSTALLED_EXE -Leaf) -Value '--remote-debugging-port=9333'
+          # 只有在引擎的默认网卡确实是隔离测试网卡时，才通过界面做真实体检。
+          $extra = @()
+          if ($env:HNG_LAN_IFINDEX -and (Get-DefaultSourceV4).ToString() -eq '192.168.77.10') {
+            . ./.github/smoke/win-lan-mocks.ps1
+            if (Start-LanMocks) { $extra += '--lan' } else { Note "mock devices not reachable: GUI scan skipped" }
+          } else { Note "test LAN not active: GUI scan skipped" }
+          python ./.github/smoke/webdriver_smoke.py --exe $env:HNG_INSTALLED_EXE --msedgedriver $drv --shots "$env:RUNNER_TEMP/evidence" --export-path "C:\hng-export\report.json" @extra
+          $rc = $LASTEXITCODE
+          Remove-Item -Path $pol -Recurse -Force -ErrorAction SilentlyContinue
+          Get-Process msedgedriver -ErrorAction SilentlyContinue | Stop-Process -Force
+          Get-Process | Where-Object { $_.Path -eq $env:HNG_INSTALLED_EXE } | Stop-Process -Force
+          exit $rc
+
+      - name: Tear down test LAN
+        if: ${{ always() && steps.lan.outcome != 'skipped' }}
+        shell: pwsh
+        run: ./.github/smoke/win-lan-teardown.ps1
+
+      - name: Uninstall GUI-test install
+        if: ${{ always() && env.HNG_INSTALLED_EXE != '' }}
+        shell: pwsh
+        run: |
+          $e = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*HomeNet*'
+          if ($e) { Start-Process $e.UninstallString.Trim('"') -ArgumentList '/S' -Wait }
+
+      - name: Gather evidence
+        if: ${{ always() }}
+        shell: pwsh
+        run: |
+          $ev = Join-Path $env:RUNNER_TEMP 'evidence'
+          New-Item -ItemType Directory -Force -Path $ev | Out-Null
+          foreach ($p in @("$env:RUNNER_TEMP/hng-lan", "$env:RUNNER_TEMP/hng-install-logs", 'C:/hng-export') + @(Get-ChildItem "$env:RUNNER_TEMP/winlan-services*" -ErrorAction SilentlyContinue | ForEach-Object FullName)) {
+            if (Test-Path $p) { Copy-Item $p $ev -Recurse -Force }
+          }
+          Get-ChildItem $ev -Recurse | ForEach-Object FullName
+
+      - name: Publish smoke report
+        if: ${{ always() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/smoke/post-report.sh "smoke report: windows"
+
+      - name: Upload screenshots, reports and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-windows-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ---------------------------------------------------------------- macOS
+  # macOS runner 按 10 倍计费：手动运行（默认勾选）或提交说明里带 [macos] 时才运行。
+  macos:
+    name: macOS app + CLI smoke
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos) || contains(github.event.head_commit.message, '[macos]') }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: smoke-macos
+          workspaces: |
+            . -> target
+
+      - name: Install tauri-cli
+        run: |
+          if ! cargo tauri --version 2>/dev/null | grep -q '^tauri-cli 2\.'; then
+            cargo install tauri-cli --version "^2" --locked
+          fi
+          cargo tauri --version
+
+      - name: Build hng (release)
+        run: cargo build --release --locked -p hng-cli
+
+      - name: Build .app + .dmg (unsigned)
+        id: build
+        working-directory: ${{ env.TAURI_DIR }}
+        run: cargo tauri build --ci --bundles app,dmg
+
+      - name: CLI smoke (help, refusals, fix --list, wipe, real-network scope check)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/smoke/cli-smoke.ps1 -Hng target/release/hng -RealNetScan
+
+      - name: App bundle + launch smoke
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash .github/smoke/mac-app.sh target/release/bundle "$RUNNER_TEMP/shots"
+
+      - name: Publish smoke report
+        if: ${{ always() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/smoke/post-report.sh "smoke report: macos"
+
+      - name: Upload evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-macos-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/shots
+            target/release/bundle/dmg/*.dmg
+          if-no-files-found: warn
+          retention-days: 7
