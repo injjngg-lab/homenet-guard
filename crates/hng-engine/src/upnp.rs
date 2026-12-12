@@ -33,6 +33,9 @@ pub struct IgdResult {
     pub natpmp_enabled: bool,
 }
 
+/// 读取 UPnP 端口映射表的总时限。
+const MAPPING_BUDGET: Duration = Duration::from_secs(30);
+
 struct ControlPoint {
     addr: SocketAddr,
     host: String,
@@ -159,14 +162,29 @@ pub async fn check_igd(ctx: &Context, ssdp: &BTreeMap<Ipv4Addr, SsdpInfo>) -> Ig
             if let Ok(t) = soap(&cp, "GetExternalIPAddress", &[]).await {
                 res.external_ip = xml_tag(&t, "NewExternalIPAddress").and_then(|s| s.parse().ok());
             }
-            for i in 0..512u32 {
-                match soap(
-                    &cp,
-                    "GetGenericPortMappingEntry",
-                    &[("NewPortMappingIndex", i.to_string())],
+            // 整个映射表最多读 30 秒：恶意/故障设备可以每条都拖到超时前才回答（512 条 × 4 秒 ≈ 34 分钟）。
+            let deadline = tokio::time::Instant::now() + MAPPING_BUDGET;
+            let slow = |i: u32| {
+                format!(
+                    "设备回应太慢，{} 秒内只读到前 {i} 条映射，其余未读取",
+                    MAPPING_BUDGET.as_secs()
                 )
-                .await
-                {
+            };
+            for i in 0..512u32 {
+                let r = tokio::time::timeout_at(
+                    deadline,
+                    soap(
+                        &cp,
+                        "GetGenericPortMappingEntry",
+                        &[("NewPortMappingIndex", i.to_string())],
+                    ),
+                )
+                .await;
+                let Ok(r) = r else {
+                    res.mapping_read_error = Some(slow(i));
+                    break;
+                };
+                match r {
                     Ok(t) => {
                         let g = |k: &str| xml_tag(&t, k).unwrap_or_default();
                         res.mappings.push(PortMapping {
@@ -183,7 +201,9 @@ pub async fn check_igd(ctx: &Context, ssdp: &BTreeMap<Ipv4Addr, SsdpInfo>) -> Ig
                     Err(e) => {
                         let m = e.to_string();
                         // 713 = SpecifiedArrayIndexInvalid，表示已读完；其他错误要如实报告。
-                        if i == 0 && !m.contains("713") && !m.contains("500") {
+                        if tokio::time::Instant::now() >= deadline {
+                            res.mapping_read_error = Some(slow(i));
+                        } else if i == 0 && !m.contains("713") && !m.contains("500") {
                             res.mapping_read_error = Some(m);
                         }
                         break;
@@ -194,7 +214,7 @@ pub async fn check_igd(ctx: &Context, ssdp: &BTreeMap<Ipv4Addr, SsdpInfo>) -> Ig
         }
     }
     // NAT-PMP（UDP 5351）：请求外网地址。
-    if let Some(gw) = gw {
+    if let Some(gw) = gw.filter(|g| ctx.scope.contains(IpAddr::V4(*g))) {
         if let Some(ip) = natpmp_external(gw).await {
             res.natpmp_enabled = true;
             res.natpmp_external_ip = Some(ip);

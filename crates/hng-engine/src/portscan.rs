@@ -148,15 +148,41 @@ pub async fn scan_host(
     }
     open.sort_unstable();
     // 服务探测：每台设备串行进行少量并发，避免压垮低端设备。
+    // 每台设备的服务探测有总时限：“所有端口都接受连接、然后每个都慢吞吞回应”的设备（tarpit）
+    // 不能把整个体检拖上几十分钟。超时的端口仍如实列为开放，只是没有识别出服务。
+    let deadline = tokio::time::Instant::now() + probe_budget(ctx.opts.deep);
     let sem = Arc::new(Semaphore::new(4));
     let futs = open.iter().map(|&p| {
         let sem = sem.clone();
         async move {
-            let _s = sem.acquire().await.ok();
-            probe(SocketAddr::new(ip, p)).await
+            let addr = SocketAddr::new(ip, p);
+            let fut = async {
+                let _s = sem.acquire().await.ok();
+                probe(addr).await
+            };
+            tokio::time::timeout_at(deadline, fut)
+                .await
+                .unwrap_or_else(|_| unprobed(addr))
         }
     });
     futures::future::join_all(futs).await
+}
+
+/// 每台设备服务探测的总时限。
+pub fn probe_budget(deep: bool) -> Duration {
+    Duration::from_secs(if deep { 180 } else { 60 })
+}
+
+/// 没来得及做服务探测的开放端口：只按端口号猜服务名，不臆造任何探测结果。
+fn unprobed(addr: SocketAddr) -> OpenPort {
+    OpenPort {
+        port: addr.port(),
+        proto: "tcp".into(),
+        service: guess_service(addr.port()).into(),
+        banner: None,
+        tags: vec![],
+        detail: None,
+    }
 }
 
 /// 对一个开放端口做服务探测。

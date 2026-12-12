@@ -219,9 +219,12 @@ fn service_of(name: &str) -> String {
     }
 }
 
+/// 每台设备每类信息最多保留的条数：恶意设备可以在几秒内发出成千上万个不同的应答。
+const MAX_PER_DEVICE: usize = 16;
+
 fn push_unique(v: &mut Vec<String>, s: String) {
-    let s = s.trim().to_string();
-    if !s.is_empty() && !v.contains(&s) {
+    let s = clean_text(s.trim().as_bytes(), 200);
+    if !s.is_empty() && v.len() < MAX_PER_DEVICE && !v.contains(&s) {
         v.push(s);
     }
 }
@@ -260,7 +263,11 @@ pub async fn ssdp(ctx: &Context) -> BTreeMap<Ipv4Addr, SsdpInfo> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // 对网关单播一次（部分路由器不回应组播）。
-    if let Some(gw) = ctx.net.gateway_v4 {
+    if let Some(gw) = ctx
+        .net
+        .gateway_v4
+        .filter(|g| ctx.scope.contains(IpAddr::V4(*g)))
+    {
         let msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n";
         let _ = sock
             .send_to(msg.as_bytes(), SocketAddr::new(IpAddr::V4(gw), 1900))
@@ -292,7 +299,8 @@ pub async fn ssdp(ctx: &Context) -> BTreeMap<Ipv4Addr, SsdpInfo> {
         }
     }
     // 读取描述文件（只读，限制大小；只访问本网段内、端口与 SSDP 回应一致的地址）。
-    for (ip, info) in out.iter_mut() {
+    // 各设备并行读取：一台故意慢吞吞回应的设备不能把其他设备（以及整个体检）拖住。
+    let futs = out.iter_mut().map(|(ip, info)| async move {
         // 只尝试指向回应者自己的 LOCATION：恶意/异常设备可能先发一串指向外网、file:// 的地址，
         // 如果先截取前 3 个再过滤，真正的描述文件地址就会被挤掉。
         let locs: Vec<String> = info
@@ -315,7 +323,8 @@ pub async fn ssdp(ctx: &Context) -> BTreeMap<Ipv4Addr, SsdpInfo> {
                 }
             }
         }
-    }
+    });
+    futures::future::join_all(futs).await;
     out
 }
 

@@ -258,8 +258,10 @@ impl Device {
         }
     }
     pub fn add_hostname(&mut self, h: &str) {
-        let h = h.trim().trim_end_matches('.').to_string();
-        if !h.is_empty() && !self.hostnames.contains(&h) {
+        // 名称来自设备（mDNS/NetBIOS/UPnP），可能含终端控制序列（ESC[…）或超长内容：
+        // 统一清洗后再保存，命令行直接打印也不会被注入终端转义序列。
+        let h = crate::util::clean_text(h.trim().trim_end_matches('.').as_bytes(), 80);
+        if !h.is_empty() && self.hostnames.len() < 16 && !self.hostnames.contains(&h) {
             self.hostnames.push(h);
         }
     }
