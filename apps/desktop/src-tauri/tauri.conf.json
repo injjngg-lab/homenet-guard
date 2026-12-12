@@ -61,7 +61,7 @@
         "installMode": "currentUser"
       },
       "wix": {
-        "language": ["zh-CN", "en-US"]
+        "language": ["zh-CN"]
       }
     },
     "macOS": {
