@@ -154,4 +154,14 @@ $left = if ($installDir -and (Test-Path $installDir)) { @(Get-ChildItem -Path $i
 Check (-not ($installDir -and (Test-Path $installDir))) "install directory removed ($($left.Count) leftover items)"
 if ($left.Count -gt 0) { Block "leftover files" (($left | ForEach-Object FullName) -join "`n") }
 Check (@(Get-Shortcuts).Count -eq 0) "shortcuts removed"
+# 卸载后残留的注册表键（Tauri 安装器记录安装目录的位置）：不算失败，但会影响之后另一种安装包的安装位置
+foreach ($k in 'HKCU:\Software\homenetguard', 'HKLM:\Software\homenetguard', 'HKCU:\Software\org.homenetguard.app', 'HKLM:\Software\org.homenetguard.app') {
+    if (Test-Path $k) {
+        $vals = @(Get-Item $k) + @(Get-ChildItem $k -Recurse -ErrorAction SilentlyContinue) | ForEach-Object {
+            $key = $_
+            "$($key.Name): " + (($key.Property | ForEach-Object { "$_=$($key.GetValue($_))" }) -join '; ')
+        }
+        Note "registry key left after $Kind uninstall: $k $(($vals | Out-String).Trim())"
+    }
+}
 Finish
