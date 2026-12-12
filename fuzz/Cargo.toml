@@ -133,3 +133,45 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "http_progress"
+path = "fuzz_targets/http_progress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mdns_packet"
+path = "fuzz_targets/mdns_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssdp_response"
+path = "fuzz_targets/ssdp_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "os_text"
+path = "fuzz_targets/os_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "router_rules"
+path = "fuzz_targets/router_rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fix_backup"
+path = "fuzz_targets/fix_backup.rs"
+test = false
+doc = false
+bench = false
+
