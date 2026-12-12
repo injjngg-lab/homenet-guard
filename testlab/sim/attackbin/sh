@@ -1,0 +1,4 @@
+#!/bin/bash
+# 模拟攻击实验室：记录任何经由 PATH 调用 sh 的行为（hng 不应调用 shell）。
+[ -n "${ATTACK_LOG:-}" ] && printf 'sh %s\n' "$*" >>"$ATTACK_LOG"
+exec /bin/sh "$@"

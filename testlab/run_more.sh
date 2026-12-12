@@ -309,4 +309,7 @@ more_main() {
   return $fail
 }
 
-more_main "$@"
+# 被 run_attack.sh 等脚本 source 时只提供函数，不执行。
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  more_main "$@"
+fi

@@ -113,6 +113,29 @@ sudo testlab/run_router.sh xiaomi
 断言 GW-LOGIN 与 RT-* 结论：小米/TP-Link 登录成功读到配置（RT-PW 黄、RT-DNS 黄）、中兴登录成功
 但配置读取未适配、华为/烽火仅指纹（GW-LOGIN 灰）。详见 `docs/router-adapters.md`。
 
+## 模拟攻击实验室（run_attack.sh）
+
+复用 `run.sh`/`run_more.sh` 的拓扑与函数，模拟设备在 `sim/attack_services.py`，断言在 `assert_attack.py`。
+hng 运行时 PATH 最前面是 `sim/attackbin/`：假的 `nmcli`（返回恶意 SSID、记录每次调用）和记录调用的 `sh`/`bash`；
+工作目录是场景输出目录，用来检查命令注入的落地文件。
+
+```bash
+sudo testlab/run_attack.sh            # = all
+sudo testlab/run_attack.sh tarpit     # 单独跑一个场景
+```
+
+| 场景 | 怎么模拟 | 预期 |
+|---|---|---|
+| `redirect` | .70：80 端口 302 到 `http://8.8.8.8/`、8080 端口 301 到网关的 18999；SSDP LOCATION 指向网关 18998 / 8.8.8.8 / 自己（但描述文件 302 到 8.8.8.8）/ 自己（但 URLBase 指向网关 18997） | 网关 18997–18999 收到的 SYN 为 0；电脑发往 8.8.8.8 的报文为 0；80 端口的“跳转”只记录在 detail 里；`UPNP-001` 绿 |
+| `tarpit` | .80：iptables 把所有 TCP 端口转到一个每 2 秒吐 1 字节、永不结束的服务；路由器 UPnP 映射表每条拖 3.5 秒、无穷多条，第一条把摄像头 554 开到公网 | 体检 ≤200 秒完成（实测约 105 秒）；tarpit 的端口如实列为开放；`UPNP-001` 红，证据含 8554→.20:554 和“设备回应太慢，30 秒内只读到前 N 条” |
+| `names` | .90：mDNS 主机名/实例/TXT、NetBIOS 名、HTTP 标题与 Server、telnet 欢迎信息、UPnP friendlyName 里都带 `<img onerror>`/`<svg onload>`/`$(touch …)`/反引号/分号/ESC 控制序列；假 nmcli 的 SSID 同样恶意；路由器开 telnet、未认证 ADB、无密码 Redis | JSON 里有原始字符串、HTML 里只有转义后的；JSON/HTML/命令行输出里没有 ESC/BEL；没有落地文件、没有调用 shell、SSID 从不作为命令参数；`EXP-TELNET` 黄、`EXP-ADB` 红、`EXP-UNAUTH` 黄 @.1；抓包：`--no-internet` 下发往本网段以外的只有 README 写明的上游光猫探测（4 个地址的 80 端口）与 198.51.100.53:53 |
+| `dhcp` | 4a：路由器不回应 DHCP，只有 .66 回应（网关填真路由器、DNS 指向自己）；4b：.66 在选项 54 里冒用路由器地址 | 4a：`DHCP-002` 黄，说明中指出 .66；4b：`DHCP-001` 红，证据中有真实来源 .66 |
+| `dnshijack` | 允许联网；路由器 DNS 把所有正常域名解析到 .66；网关对转发流量立即 RST/ICMP 拒绝 | `DNS-004` 红（解析到保留/内网地址）；TLS/HTTP 检测什么都没测到时不是绿色；抓包里每个本网段以外的目的地（DoH 三个服务器、198.51.100.53）都出现在报告的联网记录里 |
+| `arpgratuitous` | .66 向全网广播“网关 IP 在我这里”的免费 ARP | `ARP-001` 黄，报告的网关 MAC 是攻击者的 |
+| `gwout` | 电脑的默认网关 10.99.0.1 在同一链路上，但不在 192.168.50.0/24 里 | 电脑发往 10.99.0.1 的报文为 0（不做 SSDP 单播/NAT-PMP/扫描）；报告如实写出网关地址（路由器两个 IP 同一个 MAC，所以会有 `ARP-001` 黄，属于这个拓扑的预期） |
+| `vpn` | 只有 tun0（10.8.0.2/24），默认路由走 tun0 | hng 非 0 退出，中文错误“当前默认网络是 VPN/隧道（tun0）……”；tun0 上没有任何报文；没有报告 |
+| `ipv6ra` | .66 每 2 秒发恶意 IPv6 RA（2001:db8:bad::/64） | 体检正常完成；**已知缺口**：引擎没有恶意 RA 检测（打印 GAP）。内核没有 IPv6 时记为 SKIP |
+
 ## 文件
 
 - `run.sh`：搭建网络、启动模拟服务、运行 hng、断言、清理。
@@ -122,6 +145,7 @@ sudo testlab/run_router.sh xiaomi
 - `sim/services.py`：各角色的模拟服务（DNS、DHCP、SSDP/UPnP IGD、HTTP、telnet、RTSP、ADB、mDNS、MQTT、Redis）。
 - `sim/router_mocks.py`：各品牌路由器/光猫登录协议的模拟服务（登录检测实验室用）。
 - `run_router.sh`：登录检测端到端实验室（见上）。
+- `run_attack.sh`、`sim/attack_services.py`、`sim/attackbin/`、`assert_attack.py`：模拟攻击实验室（见上）。
 - `assert_report.py`：读取 JSON 报告，打印结论表并逐项断言（rule_id + 严重程度 + 目标设备、设备数量与类型等）。
 
 ## 没有模拟的部分

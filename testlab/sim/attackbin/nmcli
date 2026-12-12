@@ -1,0 +1,13 @@
+#!/bin/bash
+# 模拟攻击实验室：假的 nmcli。只有“列出 WiFi”时返回一个恶意 SSID（含 shell 命令替换、反引号、
+# HTML 脚本、终端控制序列），其余调用一律模拟“NetworkManager 没有运行”。每次调用都记录参数，
+# 用来断言 hng 从不把 SSID 当作命令参数传回去。
+[ -n "${ATTACK_LOG:-}" ] && printf 'nmcli %s\n' "$*" >>"$ATTACK_LOG"
+case " $* " in
+  *" wifi list "*)
+    printf '*:HOME$(touch /tmp/hng-pwned-ssid)`id`;<script>alert(5)</script>\033[31m:AA\\:BB\\:CC\\:DD\\:EE\\:FF:WPA2:80\n'
+    printf ' :Neighbor:11\\:22\\:33\\:44\\:55\\:66:WPA2:30\n'
+    exit 0 ;;
+esac
+echo "Error: NetworkManager is not running." >&2
+exit 8
