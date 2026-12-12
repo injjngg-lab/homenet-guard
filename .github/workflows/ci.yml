@@ -80,6 +80,40 @@ jobs:
       - name: cargo deny (licenses, bans, sources, advisories)
         run: cargo deny --locked check
 
+  # 模糊测试冒烟：每个目标跑 60 秒（nightly + cargo-fuzz），发现崩溃即失败并上传崩溃输入。
+  # 长时间运行见 docs/FUZZING.md。
+  fuzz:
+    name: fuzz smoke (nightly, 60s/target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: nightly
+
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-fuzz
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz -> target
+
+      - name: Run every fuzz target for 60s
+        run: fuzz/scripts/run_all.sh 60
+
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
   desktop:
     name: desktop check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
