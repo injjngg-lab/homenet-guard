@@ -21,7 +21,7 @@
 use super::adapter::{Adapter, AdapterError, Fingerprint, Session};
 use super::crypto::{miwifi_nonce, miwifi_password_hash};
 use super::model::RouterConfig;
-use super::web::{urlencode, Web};
+use super::web::{device_str, session_token_ok, urlencode, Web};
 use crate::gateway::Brand;
 use crate::http::Tls;
 use serde_json::Value;
@@ -33,6 +33,8 @@ pub struct XiaomiSession {
     token: String,
 }
 impl Session for XiaomiSession {}
+
+const MAX_DNS: usize = 8;
 
 fn parse_dns_list(v: &Value) -> Option<Vec<IpAddr>> {
     let info = v.get("info")?;
@@ -46,7 +48,8 @@ fn parse_dns_list(v: &Value) -> Option<Vec<IpAddr>> {
     }
     // 某些固件把 DNS 放在数组里。
     if let Some(arr) = info.get("dnsList").and_then(|x| x.as_array()) {
-        for item in arr {
+        // 列表来自设备：只取前几个，避免超长列表一路进入结论和报告。
+        for item in arr.iter().take(MAX_DNS) {
             if let Some(ip) = item.as_str().and_then(|s| s.trim().parse::<IpAddr>().ok()) {
                 out.push(ip);
             }
@@ -56,6 +59,69 @@ fn parse_dns_list(v: &Value) -> Option<Vec<IpAddr>> {
         None
     } else {
         Some(out)
+    }
+}
+
+/// 解析登录响应，取出会话 token。
+pub(crate) fn parse_login(body: &[u8]) -> Result<String, AdapterError> {
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|_| AdapterError::Protocol("登录响应不是 JSON".into()))?;
+    match v.get("token").and_then(|t| t.as_str()) {
+        Some(tok) if !tok.is_empty() => {
+            // token 会被拼进之后每个请求的路径。
+            if !session_token_ok(tok) {
+                return Err(AdapterError::Protocol("登录响应中的 token 格式异常".into()));
+            }
+            Ok(tok.to_string())
+        }
+        _ => Err(AdapterError::BadCredentials),
+    }
+}
+
+/// `misystem/newstatus`：型号与固件版本。
+pub(crate) fn apply_newstatus(cfg: &mut RouterConfig, body: &[u8]) {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    // hardware 可能是字符串（型号）或对象（含 version）。
+    match v.get("hardware") {
+        Some(Value::String(s)) => cfg.model = device_str(s),
+        Some(Value::Object(o)) => {
+            if let Some(p) = o.get("platform").and_then(|x| x.as_str()) {
+                cfg.model = device_str(p);
+            }
+            if let Some(ver) = o.get("version").and_then(|x| x.as_str()) {
+                cfg.firmware = device_str(ver);
+            }
+        }
+        _ => {}
+    }
+    if cfg.firmware.is_none() {
+        if let Some(ver) = v.get("romversion").and_then(|x| x.as_str()) {
+            cfg.firmware = device_str(ver);
+        }
+    }
+}
+
+/// `xqnetwork/wan_info`：WAN DNS。
+pub(crate) fn apply_wan_info(cfg: &mut RouterConfig, body: &[u8]) {
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        cfg.wan_dns = parse_dns_list(&v);
+    }
+}
+
+/// `xqnetwork/wifi_detail_all`：取第一个主 WiFi（非访客）的加密方式。
+pub(crate) fn apply_wifi_detail(cfg: &mut RouterConfig, body: &[u8]) {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    if let Some(arr) = v.get("info").and_then(|x| x.as_array()) {
+        if let Some(enc) = arr
+            .iter()
+            .find_map(|w| w.get("encryption").and_then(|x| x.as_str()))
+        {
+            cfg.wifi_security = device_str(enc);
+        }
     }
 }
 
@@ -102,14 +168,9 @@ impl Adapter for XiaomiAdapter {
             .post_form("/cgi-bin/luci/api/xqsystem/login", body.into_bytes())
             .await
             .map_err(|e| AdapterError::Io(e.to_string()))?;
-        let v: Value = serde_json::from_slice(&r.body)
-            .map_err(|_| AdapterError::Protocol("登录响应不是 JSON".into()))?;
-        match v.get("token").and_then(|t| t.as_str()) {
-            Some(tok) if !tok.is_empty() => Ok(XiaomiSession {
-                token: tok.to_string(),
-            }),
-            _ => Err(AdapterError::BadCredentials),
-        }
+        Ok(XiaomiSession {
+            token: parse_login(&r.body)?,
+        })
     }
 
     async fn read_config(&self, addr: IpAddr, session: &XiaomiSession) -> RouterConfig {
@@ -118,46 +179,13 @@ impl Adapter for XiaomiAdapter {
         let base = format!("/cgi-bin/luci/;stok={}/api", session.token);
 
         if let Ok(r) = web.get(&format!("{base}/misystem/newstatus")).await {
-            if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
-                // hardware 可能是字符串（型号）或对象（含 version）。
-                match v.get("hardware") {
-                    Some(Value::String(s)) => cfg.model = Some(s.clone()),
-                    Some(Value::Object(o)) => {
-                        if let Some(p) = o.get("platform").and_then(|x| x.as_str()) {
-                            cfg.model = Some(p.to_string());
-                        }
-                        if let Some(ver) = o.get("version").and_then(|x| x.as_str()) {
-                            cfg.firmware = Some(ver.to_string());
-                        }
-                    }
-                    _ => {}
-                }
-                if cfg.firmware.is_none() {
-                    if let Some(ver) = v.get("romversion").and_then(|x| x.as_str()) {
-                        cfg.firmware = Some(ver.to_string());
-                    }
-                }
-            }
+            apply_newstatus(&mut cfg, &r.body);
         }
-
         if let Ok(r) = web.get(&format!("{base}/xqnetwork/wan_info")).await {
-            if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
-                cfg.wan_dns = parse_dns_list(&v);
-            }
+            apply_wan_info(&mut cfg, &r.body);
         }
-
         if let Ok(r) = web.get(&format!("{base}/xqnetwork/wifi_detail_all")).await {
-            if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
-                if let Some(arr) = v.get("info").and_then(|x| x.as_array()) {
-                    // 取第一个主 WiFi（非访客）的加密方式。
-                    if let Some(enc) = arr
-                        .iter()
-                        .find_map(|w| w.get("encryption").and_then(|x| x.as_str()))
-                    {
-                        cfg.wifi_security = Some(enc.to_string());
-                    }
-                }
-            }
+            apply_wifi_detail(&mut cfg, &r.body);
         }
         cfg
     }
@@ -193,6 +221,40 @@ mod tests {
         let dns = parse_dns_list(&v).unwrap();
         assert_eq!(dns.len(), 2);
         assert_eq!(dns[0].to_string(), "120.76.76.76");
+    }
+
+    #[test]
+    fn hostile_login_and_status_responses() {
+        assert_eq!(
+            parse_login(br#"{"code":0,"token":"0f3a9c"}"#).unwrap(),
+            "0f3a9c"
+        );
+        // token 会拼进请求路径：带换行/空格/斜杠的一律拒绝（不能借此改写发往设备的请求）。
+        for t in ["a\r\nX-Evil: 1", "a b", "../../x", "a?b", ""] {
+            let body = serde_json::json!({ "token": t }).to_string();
+            assert!(parse_login(body.as_bytes()).is_err(), "{t:?}");
+        }
+        assert!(parse_login(&[b'{'; 100_000]).is_err());
+        let mut cfg = RouterConfig::default();
+        let big = "R\u{1b}A".repeat(100_000);
+        apply_newstatus(
+            &mut cfg,
+            serde_json::json!({ "hardware": big })
+                .to_string()
+                .as_bytes(),
+        );
+        let m = cfg.model.clone().unwrap();
+        assert!(m.chars().count() <= 121 && !m.contains('\u{1b}'));
+        let dns: Vec<String> = (0..1000)
+            .map(|i| format!("10.0.{}.{}", i / 256, i % 256))
+            .collect();
+        apply_wan_info(
+            &mut cfg,
+            serde_json::json!({ "info": { "dnsList": dns } })
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(cfg.wan_dns.unwrap().len(), MAX_DNS);
     }
 
     #[test]

@@ -8,6 +8,15 @@ use crate::http::{self, HttpResponse, Request, Tls};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+/// Cookie 罐上限：家用路由器的登录会话只用一两个 Cookie。
+const MAX_COOKIES: usize = 32;
+const MAX_COOKIE_NAME: usize = 256;
+const MAX_COOKIE_VALUE: usize = 4096;
+
+fn cookie_token_ok(s: &str, max: usize) -> bool {
+    s.len() <= max && !s.chars().any(|c| c.is_control() || c == ';')
+}
+
 /// 一个带 Cookie 的会话。
 pub struct Web {
     addr: IpAddr,
@@ -50,9 +59,23 @@ impl Web {
             }
             let pair = v.split(';').next().unwrap_or("").trim();
             if let Some((name, val)) = pair.split_once('=') {
-                let name = name.trim().to_string();
-                self.cookies.retain(|(n, _)| n != &name);
-                self.cookies.push((name, val.trim().to_string()));
+                let name = name.trim();
+                let val = val.trim();
+                // Cookie 会原样放进发回设备的请求头：带控制字符（如单独的 \n）会注入额外的请求头，
+                // 超长或数量过多会让每个请求都背上巨大的头部。
+                if !cookie_token_ok(name, MAX_COOKIE_NAME)
+                    || !cookie_token_ok(val, MAX_COOKIE_VALUE)
+                {
+                    continue;
+                }
+                if name.is_empty() {
+                    continue;
+                }
+                self.cookies.retain(|(n, _)| n != name);
+                if self.cookies.len() >= MAX_COOKIES {
+                    continue;
+                }
+                self.cookies.push((name.to_string(), val.to_string()));
             }
         }
     }
@@ -117,6 +140,21 @@ impl Web {
     }
 }
 
+/// 设备在登录响应里返回的会话令牌（小米 token、TP-Link stok）会被直接拼进请求行的路径：
+/// 只接受 URL 非保留字符，拒绝空格、`/`、`?`、`#`、`\r\n` 等能改写请求的字符，并限制长度。
+pub fn session_token_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+/// 设备返回的展示用字符串（型号、固件版本、加密方式）：去控制字符并截断。
+pub fn device_str(s: &str) -> Option<String> {
+    let t = crate::util::clean_text(s.as_bytes(), 120);
+    (!t.is_empty()).then_some(t)
+}
+
 /// 对表单值做百分号编码（只保留非保留字符）。
 pub fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -163,6 +201,39 @@ mod tests {
         };
         w.remember_cookies(&r2);
         assert_eq!(w.cookie_header().as_deref(), Some("stok=1; sid=xyz"));
+    }
+
+    fn resp(cookies: Vec<String>) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            headers: cookies
+                .into_iter()
+                .map(|v| ("Set-Cookie".to_string(), v))
+                .collect(),
+            body: vec![],
+            certs: vec![],
+            bytes_sent: 0,
+            bytes_received: 0,
+        }
+    }
+
+    #[test]
+    fn hostile_cookies_are_bounded_and_cannot_inject_headers() {
+        let mut w = Web::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 80, Tls::None);
+        // HTTP 解析只按 \r\n 分行，单独的 \n 会留在头部值里。
+        w.remember_cookies(&resp(vec![
+            "sid=a\nX-Injected: 1".into(),
+            "x\ry=1".into(),
+            "=empty".into(),
+            format!("big={}", "A".repeat(100_000)),
+        ]));
+        assert_eq!(w.cookie_header(), None);
+        // 海量不同名字的 Cookie：数量有上限，且同名覆盖仍然生效。
+        w.remember_cookies(&resp((0..20_000).map(|i| format!("c{i}=v")).collect()));
+        assert_eq!(w.cookies.len(), MAX_COOKIES);
+        w.remember_cookies(&resp(vec!["c0=new".into()]));
+        assert_eq!(w.cookies.len(), MAX_COOKIES);
+        assert!(w.cookie_header().unwrap().ends_with("c0=new"));
     }
 
     #[test]

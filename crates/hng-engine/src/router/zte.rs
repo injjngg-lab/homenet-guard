@@ -30,7 +30,7 @@ pub struct ZteSession;
 impl Session for ZteSession {}
 
 /// 去掉 XML 标签，拼接纯文本（等价于参考实现的 `''.join(root.itertext())`）。
-fn xml_text(s: &str) -> String {
+pub(crate) fn xml_text(s: &str) -> String {
     let mut out = String::new();
     let mut depth = 0i32;
     for ch in s.chars() {
@@ -46,6 +46,42 @@ fn xml_text(s: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+/// 登录挑战（nonce）的最大长度：真实固件只有几十个字符。
+const MAX_NONCE: usize = 1024;
+
+/// 第 2 步：`login_entry` 的 JSON 中取 `sess_token`。
+pub(crate) fn parse_sess_token(body: &[u8]) -> Result<String, AdapterError> {
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|_| AdapterError::Protocol("login_entry 不是 JSON".into()))?;
+    Ok(v.get("sess_token")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or(AdapterError::Protocol(
+            "未取到 sess_token（可能已登录或固件不同）".into(),
+        ))?
+        .to_string())
+}
+
+/// 第 3 步：`login_token` 的 XML 文本即 nonce。
+pub(crate) fn parse_nonce(body: &[u8]) -> Result<String, AdapterError> {
+    let nonce = xml_text(&String::from_utf8_lossy(body));
+    if nonce.is_empty() {
+        return Err(AdapterError::Protocol("登录挑战为空".into()));
+    }
+    if nonce.len() > MAX_NONCE {
+        return Err(AdapterError::Protocol("登录挑战过长".into()));
+    }
+    Ok(nonce)
+}
+
+/// 第 5 步：`login_need_refresh` 为真即成功。
+pub(crate) fn login_succeeded(body: &[u8]) -> bool {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    v.get("login_need_refresh")
+        .map(|x| x.as_bool() == Some(true) || x.as_i64().unwrap_or(0) != 0)
+        .unwrap_or(false)
 }
 
 impl Adapter for ZteAdapter {
@@ -86,25 +122,13 @@ impl Adapter for ZteAdapter {
             .get("/?_type=loginData&_tag=login_entry")
             .await
             .map_err(|e| AdapterError::Io(e.to_string()))?;
-        let v: Value = serde_json::from_slice(&r.body)
-            .map_err(|_| AdapterError::Protocol("login_entry 不是 JSON".into()))?;
-        let sess = v
-            .get("sess_token")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or(AdapterError::Protocol(
-                "未取到 sess_token（可能已登录或固件不同）".into(),
-            ))?
-            .to_string();
+        let sess = parse_sess_token(&r.body)?;
         // 3. nonce
         let r = web
             .get("/?_type=loginData&_tag=login_token")
             .await
             .map_err(|e| AdapterError::Io(e.to_string()))?;
-        let nonce = xml_text(&r.body_text());
-        if nonce.is_empty() {
-            return Err(AdapterError::Protocol("登录挑战为空".into()));
-        }
+        let nonce = parse_nonce(&r.body)?;
         // 4 + 5. 提交
         let hashed = zte_password_hash(password, &nonce);
         let body = format!(
@@ -117,12 +141,7 @@ impl Adapter for ZteAdapter {
             .post_form("/?_type=loginData&_tag=login_entry", body.into_bytes())
             .await
             .map_err(|e| AdapterError::Io(e.to_string()))?;
-        let v: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
-        let ok = v
-            .get("login_need_refresh")
-            .map(|x| x.as_bool() == Some(true) || x.as_i64().unwrap_or(0) != 0)
-            .unwrap_or(false);
-        if ok {
+        if login_succeeded(&r.body) {
             Ok(ZteSession)
         } else {
             Err(AdapterError::BadCredentials)
