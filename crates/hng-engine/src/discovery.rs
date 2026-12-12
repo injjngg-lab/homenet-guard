@@ -402,10 +402,27 @@ pub async fn fetch_description(ctx: &Context, ip: Ipv4Addr, loc: &str) -> Option
 /// 取第一个指定标签的文本（容忍命名空间前缀）。用正则而不是完整 XML 解析：输入来自不可信设备，
 /// 只需要几个简单字段，越简单越不容易出问题。
 pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let re = regex::Regex::new(&format!(
-        r"(?s)<(?:[A-Za-z0-9_]+:)?{tag}(?:\s[^>]*)?>([^<]*)</(?:[A-Za-z0-9_]+:)?{tag}\s*>"
-    ))
-    .ok()?;
+    // 编译好的正则按标签名缓存：读端口映射表时每条 SOAP 应答要取 8 个标签、最多 512 条，
+    // 每次都重新编译正则很慢。调用方传入的标签名都是常量，缓存不会无限增长。
+    static CACHE: once_cell::sync::Lazy<
+        std::sync::Mutex<std::collections::HashMap<String, regex::Regex>>,
+    > = once_cell::sync::Lazy::new(Default::default);
+    let re = {
+        let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        match c.get(tag) {
+            Some(re) => re.clone(),
+            None => {
+                let re = regex::Regex::new(&format!(
+                    r"(?s)<(?:[A-Za-z0-9_]+:)?{}(?:\s[^>]*)?>([^<]*)</(?:[A-Za-z0-9_]+:)?{}\s*>",
+                    regex::escape(tag),
+                    regex::escape(tag)
+                ))
+                .ok()?;
+                c.insert(tag.to_string(), re.clone());
+                re
+            }
+        }
+    };
     let raw = re.captures(xml)?.get(1)?.as_str();
     let s = raw
         .replace("&lt;", "<")

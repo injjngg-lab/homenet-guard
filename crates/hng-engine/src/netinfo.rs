@@ -3,6 +3,7 @@
 use crate::model::NetworkSummary;
 use crate::util::{normalize_mac, run_cmd};
 use ipnet::{Ipv4Net, Ipv6Net};
+use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -114,8 +115,10 @@ pub async fn read_neighbors() -> BTreeMap<Ipv4Addr, String> {
 /// 解析 Linux /proc/net/arp、Windows `arp -a`、macOS `arp -an` 的输出。
 /// 只依赖 IP 与 MAC 的格式，不依赖系统语言（中文 Windows 的列名不同）。
 pub fn parse_neighbors(text: &str) -> BTreeMap<Ipv4Addr, String> {
-    let ip_re = Regex::new(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b").unwrap();
-    let mac_re = Regex::new(r"\b([0-9A-Fa-f]{1,2}(?:[:-][0-9A-Fa-f]{1,2}){5})\b").unwrap();
+    static IP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b").unwrap());
+    static MAC_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"\b([0-9A-Fa-f]{1,2}(?:[:-][0-9A-Fa-f]{1,2}){5})\b").unwrap());
+    let (ip_re, mac_re) = (&*IP_RE, &*MAC_RE);
     let mut out = BTreeMap::new();
     for line in text.lines() {
         let l = line.to_lowercase();
