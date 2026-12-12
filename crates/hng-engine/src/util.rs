@@ -41,9 +41,52 @@ pub fn is_locally_administered(mac: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 系统自带命令的实际路径。
+///
+/// Windows 上按程序名启动子进程时，系统会**先在本程序所在的目录**里找同名 exe：用户把本软件
+/// 放在“下载”文件夹里运行（还常常是“以管理员身份运行”来做一键修复），旁边被放了一个
+/// `netsh.exe`/`net.exe`，就会以管理员权限执行它。因此 Windows 一律使用
+/// `%SystemRoot%\System32` 下的绝对路径；macOS 的系统命令位置固定，也用绝对路径。
+/// Linux 各发行版路径不一，沿用 PATH（与用户在终端里执行同名命令一致）。
+pub fn system_program(name: &str) -> std::ffi::OsString {
+    system_program_for(name, std::env::consts::OS, std::env::var_os("SystemRoot"))
+}
+
+fn system_program_for(
+    name: &str,
+    os: &str,
+    system_root: Option<std::ffi::OsString>,
+) -> std::ffi::OsString {
+    let simple = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !simple {
+        return name.into();
+    }
+    match os {
+        "windows" => {
+            // 只接受形如 C:\Windows 的绝对路径，否则退回默认位置。
+            let root = system_root
+                .and_then(|r| r.into_string().ok())
+                .filter(|r| {
+                    let b = r.as_bytes();
+                    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+                })
+                .unwrap_or_else(|| r"C:\Windows".to_string());
+            format!(r"{}\System32\{name}.exe", root.trim_end_matches('\\')).into()
+        }
+        "macos" => match name {
+            "networksetup" | "system_profiler" | "arp" => format!("/usr/sbin/{name}").into(),
+            _ => name.into(),
+        },
+        _ => name.into(),
+    }
+}
+
 /// 运行系统命令（只用于读取系统信息，如 arp 表、WiFi 信息）。带超时，不弹出控制台窗口。
 pub async fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
-    let mut cmd = tokio::process::Command::new(program);
+    let mut cmd = tokio::process::Command::new(system_program(program));
     cmd.args(args)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null());
@@ -122,6 +165,29 @@ mod tests {
         assert!(normalize_mac("zz:00:00:00:00:00").is_none());
         assert!(is_locally_administered("da:a1:19:00:00:01"));
         assert!(!is_locally_administered("a4:5e:60:00:11:22"));
+    }
+    #[test]
+    fn system_programs_use_absolute_paths() {
+        let w = |n: &str, r: Option<&str>| {
+            system_program_for(n, "windows", r.map(Into::into))
+                .into_string()
+                .unwrap()
+        };
+        assert_eq!(
+            w("netsh", Some(r"C:\Windows")),
+            r"C:\Windows\System32\netsh.exe"
+        );
+        assert_eq!(w("net", Some(r"D:\WIN\")), r"D:\WIN\System32\net.exe");
+        // 环境变量被改成相对路径/空：退回默认位置，绝不按名字在当前目录或程序目录里找。
+        assert_eq!(w("reg", Some(r"..\evil")), r"C:\Windows\System32\reg.exe");
+        assert_eq!(w("arp", None), r"C:\Windows\System32\arp.exe");
+        let m = |n: &str| system_program_for(n, "macos", None).into_string().unwrap();
+        assert_eq!(m("networksetup"), "/usr/sbin/networksetup");
+        assert_eq!(m("system_profiler"), "/usr/sbin/system_profiler");
+        assert_eq!(
+            system_program_for("resolvectl", "linux", None),
+            std::ffi::OsString::from("resolvectl")
+        );
     }
     #[test]
     fn clean() {

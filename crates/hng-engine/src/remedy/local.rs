@@ -280,7 +280,7 @@ pub fn parse_nmcli_dns(out: &str) -> (Vec<IpAddr>, Option<bool>) {
 
 /// 运行一条命令，返回（是否成功, 输出）。不经过 shell，带超时。
 pub async fn run_status(c: &Cmd) -> (bool, String) {
-    let mut command = tokio::process::Command::new(c.program);
+    let mut command = tokio::process::Command::new(crate::util::system_program(c.program));
     command
         .args(&c.args)
         .kill_on_drop(true)
@@ -306,7 +306,7 @@ pub async fn run_status(c: &Cmd) -> (bool, String) {
 
 /// 原样运行输出（逐行保留），用于解析。
 async fn run_lines(program: &'static str, args: &[&str]) -> Option<String> {
-    let mut command = tokio::process::Command::new(program);
+    let mut command = tokio::process::Command::new(crate::util::system_program(program));
     command
         .args(args)
         .kill_on_drop(true)
@@ -339,7 +339,7 @@ pub async fn snapshot() -> Result<LocalDnsBackup, String> {
         validate_name(&friendly)?;
         let guid = iface.name.clone();
         let mut automatic = None;
-        let mut servers = vec![];
+        let mut servers: Vec<IpAddr> = vec![];
         if validate_guid(&guid) {
             let key = format!(
                 r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{guid}"
@@ -351,8 +351,13 @@ pub async fn snapshot() -> Result<LocalDnsBackup, String> {
                 }
             }
         }
-        if servers.is_empty() {
-            servers = iface.dns_servers.clone();
+        // 读不到注册表就不知道修改前是“自动获取”还是“手动指定”：系统报告的生效 DNS 里
+        // 可能正是 DHCP 下发的地址，按它回滚会把“自动获取”错改成固定 DNS。无法保证原样还原，拒绝修改。
+        if automatic.is_none() {
+            return Err(
+                "无法读取当前 DNS 是“自动获取”还是“手动指定”，不能保证修复后能原样还原，已拒绝修改。请按教程手动修改。"
+                    .into(),
+            );
         }
         // 先检测管理员权限（`net session` 只有管理员才能成功）。
         let (admin, _) = run_status(&cmd("net", &["session"])).await;
