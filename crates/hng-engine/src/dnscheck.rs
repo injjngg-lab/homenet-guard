@@ -140,11 +140,14 @@ pub async fn run(ctx: &Context) -> Vec<Finding> {
     // 2. 不存在域名探针（对每个系统 DNS 服务器分别测试）
     let mut nx_hijack = vec![];
     let mut nx_ok = vec![];
+    // 真正给出了回答的服务器数：一个都没回答时不能说“被正确处理”。
+    let mut nx_answered = 0usize;
     for s in &servers {
         let name = format!("hng-{}.com", crate::util::random_label(20));
         let addr = SocketAddr::new(*s, 53);
         match dnsmsg::udp_query(addr, &name, RecordType::A, timeout).await {
             Ok(Some(a)) => {
+                nx_answered += 1;
                 if !a.ips.is_empty() {
                     nx_hijack.push(format!(
                         "向 {s} 查询不存在的域名 {name}，却得到了地址 {:?}",
@@ -177,6 +180,18 @@ pub async fn run(ctx: &Context) -> Vec<Finding> {
                 .fix("把路由器和电脑的 DNS 改为可信的公共 DNS（如 223.5.5.5 或 119.29.29.29），或在浏览器里开启“安全 DNS（DoH）”。若是运营商所为，可拨打客服要求关闭“DNS 纠错/导航”服务。")
                 .evidences(nx_hijack),
         );
+    } else if nx_answered == 0 {
+        out.push(
+            Finding::new(
+                "DNS-002",
+                Module::Mitm,
+                Severity::Gray,
+                "未能检测 DNS 是否会把不存在的网址解析到别处",
+            )
+            .what("向本机的 DNS 服务器查询随机网址时没有收到任何回答，无法判断。")
+            .risk("可能是 DNS 服务器暂时不可用或网络受限；未检测不代表没有劫持。")
+            .evidences(nx_ok),
+        );
     } else {
         out.push(
             Finding::new(
@@ -201,9 +216,15 @@ pub async fn run(ctx: &Context) -> Vec<Finding> {
                 .fix("如果你没有开启路由器的家长控制或广告过滤，建议在浏览器和系统中启用加密 DNS（DoH/DoT），它们无法被这种方式拦截。")
                 .evidence(format!("发往 {trap} 的查询收到来自 {} 的应答，结果 {:?}，耗时 {} 毫秒", a.from, a.ips, a.rtt_ms)),
         ),
-        Ok(None) | Err(_) => out.push(
+        Ok(None) => out.push(
             Finding::new("DNS-003", Module::Mitm, Severity::Green, "未发现 DNS 透明拦截")
                 .what("发往保留地址的 DNS 查询没有被任何设备代答。"),
+        ),
+        // 查询根本没发出去（例如没有路由）：检测没有运行，不能显示为绿色。
+        Err(e) => out.push(
+            Finding::new("DNS-003", Module::Mitm, Severity::Gray, "未检测 DNS 透明拦截")
+                .what("探测查询没能发出（网络不可达），无法判断是否有设备在拦截 DNS。")
+                .evidence(format!("发往 {trap} 的查询失败：{e}")),
         ),
     }
     ctx.log_net(
