@@ -12,6 +12,7 @@
 """
 
 import argparse
+import json
 import os
 import socket
 import socketserver
@@ -124,17 +125,25 @@ def main():
     ap.add_argument("--ready", required=True)
     a = ap.parse_args()
 
-    http_on(a.router, 80, "TL-WDR5620", "TP-LINK HTTPD/1.0")
-    tcp_on(a.router, 23, S.telnet_login("TL-WDR5620"))
-    dns_on(a.router)
-
-    tcp_on(a.camera, 23, S.telnet_shell)
-    tcp_on(a.camera, 554, S.rtsp_handler("dirty", a.camera))
-    tcp_on(a.camera, 6379, S.redis_handler("dirty"))
-    dns_on(a.camera, hijack_to=S.AD_IP)
+    jobs = [
+        ("router http 80", lambda: http_on(a.router, 80, "TL-WDR5620", "TP-LINK HTTPD/1.0")),
+        ("router telnet 23", lambda: tcp_on(a.router, 23, S.telnet_login("TL-WDR5620"))),
+        ("router dns 53", lambda: dns_on(a.router)),
+        ("camera telnet 23", lambda: tcp_on(a.camera, 23, S.telnet_shell)),
+        ("camera rtsp 554", lambda: tcp_on(a.camera, 554, S.rtsp_handler("dirty", a.camera))),
+        ("camera redis 6379", lambda: tcp_on(a.camera, 6379, S.redis_handler("dirty"))),
+        ("camera dns 53", lambda: dns_on(a.camera, hijack_to=S.AD_IP)),
+    ]
+    failed = []
+    for name, fn in jobs:
+        try:
+            fn()
+        except OSError as e:
+            log(f"FAILED to start {name}: {e!r}")
+            failed.append(f"{name}: {e}")
 
     with open(a.ready, "w") as f:
-        f.write(str(os.getpid()))
+        f.write(json.dumps({"pid": os.getpid(), "failed": failed}))
     log("ready")
     while True:
         time.sleep(3600)

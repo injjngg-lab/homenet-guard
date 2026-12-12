@@ -7,7 +7,8 @@ SHOTS="$2"
 mkdir -p "$SHOTS"
 S="${GITHUB_STEP_SUMMARY:-/dev/null}"
 fails=0
-say() { echo "$*"; echo "$*" >>"$S"; }
+R="${RUNNER_TEMP:-/tmp}/smoke-report.md"
+say() { echo "$*"; echo "$*" >>"$S"; echo "$*" >>"$R"; }
 pass() { say "- PASS: $*"; }
 fail() { say "- **FAIL**: $*"; echo "::error title=macOS app::$*"; fails=$((fails + 1)); }
 check() { if eval "$1"; then pass "$2"; else fail "$2"; fi; }
@@ -62,7 +63,7 @@ if kill -0 "$PID" 2>/dev/null; then
 else
   wait "$PID"; rc=$?
   fail "app exited within 15 s (exit $rc)"
-  say '```'; tail -50 "$SHOTS/app-stdout.log" >>"$S"; say '```'
+  say '```'; say "$(tail -50 "$SHOTS/app-stdout.log")"; say '```'
 fi
 say ""
 [ $fails = 0 ] && say "**all checks passed**" || say "**$fails failure(s)**"

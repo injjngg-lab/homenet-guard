@@ -246,8 +246,9 @@ def export(wd, path):
 
 def finish():
     text = "\n".join(out) + (f"\n\n**WebDriver: {len(fails)} failed**\n" if fails else "\n\n**WebDriver checks passed**\n")
-    s = os.environ.get("GITHUB_STEP_SUMMARY")
-    if s:
+    for s in (os.environ.get("GITHUB_STEP_SUMMARY"), os.path.join(os.environ.get("RUNNER_TEMP", ""), "smoke-report.md") if os.environ.get("RUNNER_TEMP") else None):
+        if not s:
+            continue
         with open(s, "a", encoding="utf-8") as fh:
             fh.write("\n### desktop app via WebDriver\n\n" + text + "\n")
     return 1 if fails else 0

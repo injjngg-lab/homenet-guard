@@ -7,10 +7,17 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 $script:SmokeFailures = [System.Collections.Generic.List[string]]::new()
 $script:SmokeSection = ''
 
+# 除了步骤摘要，还追加到 $RUNNER_TEMP/smoke-report.md；任务结束时 post-report.sh 把它发布成一个 check run，
+# 这样不用下载日志也能通过 API 读到完整结果。
+$script:SmokeReport = if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'smoke-report.md' } else { $null }
+
 function Summary([string]$text) {
     Write-Host $text
     if ($env:GITHUB_STEP_SUMMARY) {
         Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $text -Encoding utf8
+    }
+    if ($script:SmokeReport) {
+        Add-Content -Path $script:SmokeReport -Value $text -Encoding utf8
     }
 }
 

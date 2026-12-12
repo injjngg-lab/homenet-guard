@@ -111,8 +111,9 @@ def main():
 
     text = "\n".join(out) + ("\n\n**report assertions: %d failed**\n" % len(fails) if fails else "\n\n**report assertions passed**\n")
     print(text)
-    s = os.environ.get("GITHUB_STEP_SUMMARY")
-    if s:
+    for s in (os.environ.get("GITHUB_STEP_SUMMARY"), os.path.join(os.environ.get("RUNNER_TEMP", ""), "smoke-report.md") if os.environ.get("RUNNER_TEMP") else None):
+        if not s:
+            continue
         with open(s, "a", encoding="utf-8") as fh:
             fh.write(text + "\n")
     sys.exit(1 if fails else 0)

@@ -104,9 +104,16 @@ if ($installDir -and (Test-Path $installDir)) {
 $lnks = @(Get-Shortcuts)
 Check ($lnks.Count -ge 1) "Start-menu shortcut created ($($lnks.Count) found)"
 $wsh = New-Object -ComObject WScript.Shell
+$shellApp = New-Object -ComObject Shell.Application
 foreach ($l in $lnks) {
-    $t = $wsh.CreateShortcut($l.FullName).TargetPath
-    Summary "- shortcut: $($l.FullName) -> $t"
+    $t1 = $wsh.CreateShortcut($l.FullName).TargetPath
+    $t2 = $null
+    try { $t2 = $shellApp.NameSpace($l.DirectoryName).ParseName($l.Name).GetLink.Path } catch { $t2 = "error: $($_.Exception.Message)" }
+    # .lnk 里的 Unicode 路径字符串（LinkInfo 之后的 StringData），兜底用
+    $raw = [System.Text.Encoding]::Unicode.GetString([System.IO.File]::ReadAllBytes($l.FullName))
+    $t3 = ([regex]::Matches($raw, '[A-Za-z]:\\[^\x00]+?\.exe') | Select-Object -First 1).Value
+    Summary "- shortcut: $($l.FullName) ($($l.Length) bytes) -> WScript='$t1' Shell.Application='$t2' raw='$t3'"
+    $t = @($t1, $t2, $t3) | Where-Object { $_ -and $_ -notlike 'error:*' } | Select-Object -First 1
     Check ($t -and (Test-Path $t)) "shortcut target exists: $t"
 }
 $startMenuLnk = $lnks | Where-Object { $_.FullName -like "*Start Menu*" }
@@ -114,7 +121,7 @@ Check ($startMenuLnk.Count -ge 1) "at least one shortcut is in a Start Menu fold
 
 if ($exe) {
     Set-Content -Path (Join-Path $env:RUNNER_TEMP "installed-$Kind-exe.txt") -Value $exe.FullName -Encoding utf8
-    "HNG_INSTALLED_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+    if ($KeepInstalled) { "HNG_INSTALLED_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
     $vi = $exe.VersionInfo
     Summary "- exe version info: FileVersion=$($vi.FileVersion) ProductName=$($vi.ProductName)"
 }
