@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# 一键修复实验室：假的 systemd-resolved 命令行（只在测试命名空间里通过 PATH 优先被 hng 调用）。
+# 用 /etc/resolv.conf（ip netns exec 挂载的 /etc/netns/<ns>/resolv.conf）模拟“本机 DNS 设置”：
+#   resolvectl dns IFACE            → 打印当前 DNS（格式同真实 resolvectl）
+#   resolvectl dns IFACE IP...      → 设置 DNS
+#   resolvectl revert IFACE         → 改回“自动获取”（= DHCP 下发的 $HNG_FAKE_DHCP_DNS）
+# 安全保护：必须在 $FAKE_NETNS 指定的网络命名空间里运行，否则拒绝（防止误改宿主机的 resolv.conf）。
+set -euo pipefail
+[ -n "${FAKE_NETNS:-}" ] || { echo "fake resolvectl: FAKE_NETNS 未设置" >&2; exit 3; }
+[ "$(ip netns identify $$ 2>/dev/null)" = "$FAKE_NETNS" ] || { echo "fake resolvectl: 不在 $FAKE_NETNS 中，拒绝" >&2; exit 3; }
+[ -n "${FAKE_LOG:-}" ] && echo "resolvectl $*" >>"$FAKE_LOG"
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  dns)
+    iface="${1:?}"; shift
+    if [ $# -eq 0 ]; then
+      servers="$(awk '$1=="nameserver"{printf "%s ", $2}' /etc/resolv.conf)"
+      echo "Link 2 ($iface): ${servers% }"
+    else
+      for s in "$@"; do echo "nameserver $s"; done >/etc/resolv.conf
+    fi
+    ;;
+  revert)
+    echo "nameserver ${HNG_FAKE_DHCP_DNS:?}" >/etc/resolv.conf
+    ;;
+  *) echo "fake resolvectl: 不支持的子命令 $cmd" >&2; exit 1 ;;
+esac

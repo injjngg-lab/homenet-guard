@@ -42,12 +42,13 @@ homenet-guard/
 | 网络暴露面（模块 3） | `portscan.rs`、`exposure.rs` | TCP 全连接扫描与轻量协议探测；危险服务与后门特征判定 |
 | WiFi 安全（模块 4） | `wifi.rs` | Windows wlanapi（信息元素解析）/ Linux nmcli / macOS system_profiler；密码强度（zxcvbn） |
 | 劫持与中间人（模块 5） | `dnscheck.rs`、`dnsmsg.rs`、`tlscheck.rs`、`httpinject.rs`、`lanmitm.rs` | DNS 劫持/拦截/篡改、TLS 证书伪造与额外根证书、HTTP 注入、ARP 欺骗、恶意 DHCP |
+| 一键修复 | `remedy/actions.rs`、`remedy/apply.rs`、`remedy/local.rs`、`remedy/router_fix.rs` | 由报告推导修复计划；逐项确认 → 修改前自检 → 加密备份 → 逐项修改并自检（失败立即还原并停止）→ 只复查相关检测 → 一键回滚。见下文 |
 | 结果模型与评分 | `model.rs`、`score.rs` | `Finding`/`Report`；证据分级；“短板优先”评分 |
 | 报告导出 | `report.rs` | 自包含 HTML（严格 CSP，所有设备返回内容均转义）与 JSON |
 | 本地存储 | `store.rs` | ChaCha20-Poly1305 加密的历史状态 |
 | 基础设施 | `http.rs`、`util.rs` | 极简 HTTP/1.1 客户端（连指定 IP、不跟随跳转、限大小与超时）；时间、MAC、子进程、文本清洗 |
 
-命令行入口：`crates/hng-cli/src/main.rs`（`hng scan`、`hng wipe`）。
+命令行入口：`crates/hng-cli/src/main.rs`（`hng scan`、`hng fix`、`hng wipe`）。
 
 ## 固件已知漏洞（GW-CVE）
 
@@ -70,12 +71,38 @@ homenet-guard/
 
 对外部互联网的访问不属于“扫描”，只限于 README“本软件的联网行为”中列出的固定地址，并全部记入报告中的联网记录（`Context::log_net`）。`--no-internet`（`Options::allow_internet = false`）可关闭 DoH 比对、TLS 站点检测和 HTTP 注入检测。
 
+## 一键修复（`remedy/`）
+
+体检本身只读；“一键修复”是唯一会修改设置的功能，且必须由用户逐项确认：
+
+- **计划**：`remedy::plan(report)` 是纯函数，只根据报告推导修复项（`FixAction`：会改什么、可能的副作用、
+  需要的条件、是否已在真机验证、是否支持）。`scan::run` 结束时把**支持的**修复项挂到对应结论的
+  `Finding::fix_action` 上（可选字段，旧报告兼容）；不支持的不挂，界面回退到手动教程。
+- **本机 DNS**（`local.rs`）：DNS-001 黄（DNS 指向局域网里的非路由器设备）→ 改回自动获取；DNS-002/004
+  且本机 DNS 不是路由器 → 改为 223.5.5.5 / 119.29.29.29；若本机 DNS 就是路由器，修复属于路由器（计划里写明）。
+  Windows `netsh interface ip set dns name=<网卡> source=dhcp|static …`（先用 `net session` 检测管理员权限；
+  备份读注册表 `Tcpip\Parameters\Interfaces\{GUID}\NameServer`）、macOS `networksetup -setdnsservers <服务> Empty|<IP…>`、
+  Linux `nmcli connection modify … ; nmcli device reapply …` 或 `resolvectl dns|revert`。全部固定参数、不经 shell，
+  网卡/服务/连接名先过 `validate_name`（拒绝引号、控制字符、以 `-` 开头）。
+- **路由器**（`router_fix.rs`）：适配器的写方法默认“不支持”，只有参考开源实现里有确切请求格式的操作才能实现；
+  目前小米/TP-Link 的参考实现里都没有这些写接口，见 `docs/router-adapters.md`。
+- **执行**（`apply.rs`）：只接受计划内、支持、逐项确认过的项；未在真机验证的项需要第二次确认；修改前先做
+  网络自检（本来就不通则拒绝修改）；**任何修改之前**先把备份（本机 DNS 设置、路由器配置快照，不含任何口令）
+  用与设备清单相同的 ChaCha20-Poly1305 密钥加密保存为 `fixbackup-<编号>.bin`；每项修改后自检
+  （网关可达、系统解析器能解析 `www.baidu.com`、允许外网时再做一次固定 HTTPS 握手并记入联网记录），
+  失败立即还原该项并停止后续项；最后只复查相关检测（本机 DNS → `dnscheck`；路由器 → 重新读取配置并跑 RT-* 规则）。
+- **回滚**：`remedy::rollback(backup_id, creds)` 只在与备份时相同的网关（IP 与 MAC）上执行，逆序还原所有“已修改”的项。
+- **口令**：路由器管理密码全程 `Zeroizing`，不写盘、不进日志；修改管理密码时的新密码只在结果中出现一次
+  （命令行 `--json-out` 也不会写入），本软件不保存它，因此事后无法自动改回旧密码。
+- 引擎也会校验网关在 `Scope` 内（只操作用户自己的网关）。
+
 ## 权限模型
 
 - **默认以普通用户权限运行**。设备发现用 TCP 连接触发系统 ARP 解析后读取 ARP 表，端口扫描用 TCP 全连接，都不需要管理员权限，也不需要安装抓包驱动（WinPcap/Npcap 等）。
 - **唯一需要特权的检测是恶意 DHCP 服务器探测**（`lanmitm.rs::check_dhcp`）：它要绑定 UDP 68 端口发送 DHCPDISCOVER 并收集所有 OFFER。普通权限下绑定失败，该项如实标为“未检测”，不影响其余检测。
 - **不监听任何网络端口**：所有套接字都是主动发起的客户端连接，或绑定在临时端口上用于接收自己查询的应答（mDNS/SSDP/DNS/NAT-PMP）；DHCP 探测在需要时临时绑定 UDP 68，结束即关闭。没有任何服务端监听。
 - 读取系统信息时调用的外部程序：`arp`、`nmcli`（Linux）、`system_profiler`（macOS），均以固定参数调用，不经过 shell。
+- 一键修复修改本机 DNS 需要管理员权限（`netsh`/`networksetup`/`nmcli`/`resolvectl`）；没有权限时如实提示“需要管理员权限”，不做任何修改。
 - `unsafe` 代码：引擎 `#![deny(unsafe_code)]`，命令行 `#![forbid(unsafe_code)]`；唯一例外是 `wifi.rs` 中调用 Windows Native WiFi API 的 FFI 部分（局部 `#[allow(unsafe_code)]`）。
 
 ## 本地存储

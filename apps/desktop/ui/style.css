@@ -242,3 +242,18 @@ hr { border: none; border-top: 1px solid var(--line); margin: 20px 0 14px; }
   .summary { grid-template-columns: auto 1fr; }
   .summary-actions { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; }
 }
+
+/* ---------- 一键修复 ---------- */
+.fix-btn { margin-top: 10px; }
+.modal { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); display: flex; align-items: flex-start; justify-content: center; overflow-y: auto; padding: 32px 16px; z-index: 50; }
+.modal[hidden] { display: none; }
+.modal-box { max-width: 720px; width: 100%; }
+.modal-actions { margin-top: 14px; }
+.modal-actions button { margin-right: 8px; }
+.fix-item { border: 1px solid rgba(0, 0, 0, 0.12); border-radius: 8px; padding: 10px 14px; margin: 10px 0; }
+.fix-item h4 { margin: 8px 0 2px; font-size: 0.9em; }
+.fix-item ul { margin: 0; padding-left: 20px; }
+.fix-results { list-style: none; padding: 0; }
+.fix-results li { margin: 6px 0; }
+.fix-badge-applied { background: var(--green-bg, #e6f4ea); }
+.fix-badge-rolled_back, .fix-badge-failed { background: var(--red-bg, #fdecea); }

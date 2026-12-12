@@ -6,7 +6,8 @@
 
 ## 原则
 
-- **只读**：登录后只读取配置，绝不修改任何设置、绝不重启。
+- **只读**：登录检测只读取配置，绝不修改任何设置、绝不重启。唯一的写路径是用户逐项确认的
+  “一键修复”（见下文），且只用参考实现里确有的接口——目前路由器侧没有任何可用的写接口。
 - **只测自己的网络**：只对本机默认网关或其上游光猫发起登录（均经 `Scope::check`）。
 - **口令安全**：管理口令全程用 `zeroize::Zeroizing` 持有，绝不写盘、绝不进日志、绝不出现在
   报告/证据里（报告只写账号名）。
@@ -68,6 +69,48 @@
   `POST /cgi-bin/ajax` do_login，字段 `loginpd=<口令哈希>` → `session_valid`），但**只硬编码了一个
   已算好的口令哈希**，明文口令→哈希的算法在设备网页 JS 里、该实现未给出。
 - 因此无法由用户输入的明文口令正确生成 `loginpd`，按“不臆造协议”的原则只做指纹识别。
+
+## 一键修复（写操作）支持情况
+
+一键修复（`crates/hng-engine/src/remedy/`）给 `Adapter` 增加了一组**可选**写方法
+（`set_upnp`、`set_wps`、`set_wan_dns`、`delete_port_forward`/`add_port_forward`、`set_dmz`、
+`set_remote_mgmt`、`change_admin_password`，以及 `supports_write(op)`），**默认全部返回“不支持”**。
+规则：只有当适配器所依据的同一份开源实现里能找到确切的请求格式时，才可以覆盖对应方法；
+否则该修复项在计划中标为 `supported = false`、附上原因，界面不显示「一键修复」按钮，回退到手动教程。
+
+逐一核对参考实现（2026-12-12，下载到全新临时目录、只读阅读、未执行其中任何代码）：
+
+| 修复项 \ 品牌 | 小米 MiWiFi | TP-Link（经典 stok） | 中兴/华为/烽火 |
+|---|---|---|---|
+| 关闭 UPnP（`RouterDisableUpnp`） | 不支持 | 不支持 | 不支持 |
+| 关闭 WPS（`RouterDisableWps`） | 不支持 | 不支持 | 不支持 |
+| 修改 WAN DNS（`RouterSetDns`） | 不支持 | 不支持 | 不支持 |
+| 删除端口转发（`RouterDeletePortForward`） | 不支持 | 不支持 | 不支持 |
+| 关闭 DMZ（`RouterDisableDmz`） | 不支持 | 不支持 | 不支持 |
+| 关闭远程管理（`RouterDisableRemoteMgmt`） | 不支持 | 不支持 | 不支持 |
+| 修改管理密码（`RouterChangeAdminPassword`） | 不支持 | 不支持 | 不支持 |
+
+依据：
+
+- **小米**：dmamontov/hass-miwifi `custom_components/miwifi/luci.py`（commit 8442d60；main 分支复核相同）
+  的写接口只有 `xqnetwork/set_wifi`、`xqnetwork/set_wifi_without_restart`、`xqsystem/reboot`、
+  `misystem/led`、`xqsystem/upgrade_rom`；scientifichackers/pymiwifi `pymiwifi/api.py`（PyPI v0.0.2）只有读取接口。
+- **TP-Link**：tplinkrouterc6u（PyPI v5.45.0）经典 stok 客户端 `client/xdr.py`、`client/r.py` 的写操作只有
+  `set_wifi`（`wireless.wlan_host_2g/5g.enable`、`guest_network.guest_2g.enable`）、`system.reboot`、
+  `network.change_wan_status`（PPPoE）。端口转发的增删（`add/update/delete_ipv4_port_forward`）只在
+  `client/c6u.py`，走 `admin/nat?form=vs` + RSA/AES 加密协议，本适配器没有实现该登录，不能套用到经典 stok 协议上。
+- **中兴**：zte-f6600p-exporter 只有登录与整机配置导出；**华为/烽火**：只有指纹识别。
+
+因此目前路由器侧的修复项**全部回退到手动教程**；修复流程本身（登录 → 读取配置作为备份 → 修改 →
+网络自检 → 失败立即还原 → 重新读取配置复查）已在 `remedy/router_fix.rs` 与 `remedy/apply.rs` 实现，
+并用模拟后端做了单元测试（含故障注入）。将来为某个品牌加写操作时：在适配器里覆盖对应方法并在
+`supports_write` 声明，在源文件头注释与本表写明出处（仓库 + 文件 + commit），在
+`testlab/sim/router_mocks.py` 里按参考实现复现该端点（保留状态，重新读取能看到变化），并在
+`testlab/run_fix.sh` 加端到端用例。所有写操作 `verified_on_real_device = false`，界面/命令行会要求第二次确认
+“此型号的自动修复尚未在真机验证，可能导致断网；已自动备份，可回滚”。
+
+`router_mocks.py --audit FILE` 会识别上述参考实现中**确实存在**的写接口（以及任何未知 POST），记录并拒绝；
+`run_fix.sh router` 断言 hng 不会发出任何写请求。
 
 ## 默认口令字典（`defaults.rs`）
 

@@ -270,7 +270,7 @@ pub async fn run(
         crate::remedy::guides::HostOs::current(),
     );
     ctx.progress("完成", 100);
-    Ok(Report {
+    let mut report = Report {
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         started_at,
         finished_at: util::now_rfc3339(),
@@ -282,7 +282,10 @@ pub async fn run(
         findings,
         netlog: ctx.take_netlog(),
         out_of_scope: OUT_OF_SCOPE.iter().map(|s| s.to_string()).collect(),
-    })
+    };
+    // 给可以一键修复的结论挂上修复项（只挂支持的；不支持的由界面回退到手动教程）。
+    crate::remedy::annotate(&mut report);
+    Ok(report)
 }
 
 /// 体检开始时系统邻居表里可能还没有网关的条目（刚开机、ARP 缓存已过期），此时读不到网关 MAC。

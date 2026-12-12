@@ -1,6 +1,6 @@
 /*
  * HomeNet Guard 家网卫士：界面逻辑。
- * 只通过 window.__TAURI__ 调用本应用的三个后端命令；报告数据只用 textContent 渲染。
+ * 只通过 window.__TAURI__ 调用本应用声明的后端命令；报告数据只用 textContent 渲染。
  */
 (function () {
   'use strict';
@@ -10,6 +10,10 @@
   var $ = function (id) { return document.getElementById(id); };
 
   var scanning = false;
+  var fixing = false;
+  var fixActions = [];
+  var lastAllowInternet = true;
+  var lastFixResult = null;
   var hasReport = false;
   var screenBeforeSettings = 'start';
 
@@ -73,6 +77,7 @@
     };
     pw = null;
     routerPw = null;
+    lastAllowInternet = args.allowInternet;
     startScan(args);
     args.wifiPassword = null;
     args.routerPassword = null;
@@ -131,7 +136,16 @@
 
     var fBox = $('tab-findings');
     clearChildren(fBox);
-    findings.forEach(function (f) { fBox.appendChild(H.findingCard(document, f)); });
+    fixActions = H.collectFixActions(findings);
+    findings.forEach(function (f) {
+      var card = H.findingCard(document, f);
+      var btn = H.fixButton(document, f);
+      if (btn) {
+        btn.addEventListener('click', function () { openFixDialog(f.fix_action.id); });
+        card.appendChild(btn);
+      }
+      fBox.appendChild(card);
+    });
     if (!findings.length) fBox.appendChild(H.el(document, 'p', 'muted', '没有检测结论。'));
 
     var dBody = $('devices-body');
@@ -182,6 +196,163 @@
     setMsg($('start-error'), '');
     show('start');
   });
+
+  /* ---------- 一键修复 ---------- */
+
+  function checkedFixIds() {
+    var ids = [];
+    Array.prototype.forEach.call($('fix-items').querySelectorAll('input[type=checkbox]'), function (cb) {
+      if (cb.checked) ids.push(cb.getAttribute('data-fix-id'));
+    });
+    return ids;
+  }
+
+  function refreshFixForm() {
+    var ids = checkedFixIds();
+    var notes = H.unverifiedNotes(fixActions, ids);
+    $('fix-unverified-row').hidden = notes.length === 0;
+    $('fix-unverified-text').textContent = notes.join('；') + '。我已了解，仍要继续。';
+    if (notes.length === 0) $('fix-unverified').checked = false;
+    $('fix-router-row').hidden = !H.needsRouterLogin(fixActions, ids);
+    $('btn-fix-start').disabled = fixing || ids.length === 0 || (notes.length > 0 && !$('fix-unverified').checked);
+  }
+
+  function showFixStep(name) {
+    ['confirm', 'progress', 'result'].forEach(function (n) {
+      $('fix-step-' + n).hidden = n !== name;
+    });
+  }
+
+  function openFixDialog(preselectId) {
+    if (fixing || scanning) return;
+    var box = $('fix-items');
+    clearChildren(box);
+    fixActions.forEach(function (a) {
+      var item = H.fixItem(document, a, a.id === preselectId);
+      box.appendChild(item);
+    });
+    Array.prototype.forEach.call(box.querySelectorAll('input[type=checkbox]'), function (cb) {
+      cb.addEventListener('change', refreshFixForm);
+    });
+    $('fix-unverified').checked = false;
+    $('fix-router-pw').value = '';
+    setMsg($('fix-error'), '');
+    showFixStep('confirm');
+    refreshFixForm();
+    $('fix-dialog').hidden = false;
+  }
+
+  function closeFixDialog() {
+    if (fixing) return;
+    $('fix-dialog').hidden = true;
+    // 新密码只显示一次：关闭时立即从页面清除。
+    $('fix-newpw').textContent = '';
+    $('fix-newpw-row').hidden = true;
+    $('fix-router-pw').value = '';
+    $('fix-rb-router-pw').value = '';
+    lastFixResult = null;
+  }
+
+  $('fix-unverified').addEventListener('change', refreshFixForm);
+  $('btn-fix-cancel').addEventListener('click', closeFixDialog);
+  $('btn-fix-close').addEventListener('click', closeFixDialog);
+
+  $('btn-fix-start').addEventListener('click', function () {
+    var ids = checkedFixIds();
+    if (!ids.length || fixing) return;
+    var pwInput = $('fix-router-pw');
+    var routerPw = pwInput.value;
+    pwInput.value = '';
+    var args = {
+      ids: ids,
+      confirmedIds: ids.slice(),
+      unverifiedAcknowledged: $('fix-unverified').checked,
+      allowInternet: lastAllowInternet,
+      routerUser: $('fix-router-user').value || null,
+      routerPassword: routerPw ? routerPw : null
+    };
+    routerPw = null;
+    fixing = true;
+    $('fix-progress-stage').textContent = '准备中';
+    $('fix-progress-bar').value = 0;
+    showFixStep('progress');
+    invoke('apply_fixes', args).then(function (r) {
+      fixing = false;
+      renderFixResult(r);
+    }, function (e) {
+      fixing = false;
+      showFixStep('confirm');
+      refreshFixForm();
+      setMsg($('fix-error'), errText(e), true);
+    });
+    args.routerPassword = null;
+  });
+
+  function renderFixResult(r) {
+    lastFixResult = r;
+    setMsg($('fix-result-msg'), String(r.message || ''));
+    var ul = $('fix-result-items');
+    clearChildren(ul);
+    (r.items || []).forEach(function (it) { ul.appendChild(H.fixResultItem(document, it)); });
+    var body = $('fix-compare-body');
+    clearChildren(body);
+    var rows = (r.after || []).length ? H.beforeAfterRows(document, r) : [];
+    rows.forEach(function (tr) { body.appendChild(tr); });
+    $('fix-compare').hidden = rows.length === 0;
+    if (r.new_admin_password) {
+      $('fix-newpw').textContent = String(r.new_admin_password);
+      $('fix-newpw-row').hidden = false;
+      r.new_admin_password = null;
+    }
+    var applied = (r.items || []).filter(function (it) { return it.status === 'applied'; });
+    var routerApplied = applied.some(function (it) {
+      var a = fixActions.filter(function (x) { return x.id === it.id; })[0];
+      return H.isRouterFix(a);
+    });
+    $('btn-fix-rollback').hidden = !r.backup_id || applied.length === 0;
+    $('fix-rb-router-row').hidden = !routerApplied;
+    setMsg($('fix-rb-msg'), '');
+    showFixStep('result');
+  }
+
+  $('btn-fix-rollback').addEventListener('click', function () {
+    if (!lastFixResult || !lastFixResult.backup_id || fixing) return;
+    var pwInput = $('fix-rb-router-pw');
+    var routerPw = pwInput.value;
+    pwInput.value = '';
+    var btn = $('btn-fix-rollback');
+    btn.disabled = true;
+    fixing = true;
+    var args = {
+      backupId: String(lastFixResult.backup_id),
+      allowInternet: lastAllowInternet,
+      routerUser: $('fix-router-user').value || null,
+      routerPassword: routerPw ? routerPw : null
+    };
+    routerPw = null;
+    invoke('rollback_fixes', args).then(function (rb) {
+      fixing = false;
+      var ul = $('fix-result-items');
+      clearChildren(ul);
+      (rb.items || []).forEach(function (it) { ul.appendChild(H.fixResultItem(document, it)); });
+      $('fix-compare').hidden = true;
+      setMsg($('fix-rb-msg'), String(rb.message || ''), !rb.network_ok);
+      btn.hidden = true;
+    }, function (e) {
+      fixing = false;
+      setMsg($('fix-rb-msg'), '撤销失败：' + errText(e), true);
+    }).then(function () { btn.disabled = false; });
+    args.routerPassword = null;
+  });
+
+  if (T && T.event) {
+    T.event.listen('fix-progress', function (e) {
+      var p = e && e.payload ? e.payload : {};
+      var pct = Math.max(0, Math.min(100, Number(p.pct) || 0));
+      $('fix-progress-stage').textContent = String(p.stage || '');
+      $('fix-progress-bar').value = pct;
+    });
+  }
 
   /* ---------- 设置 ---------- */
 

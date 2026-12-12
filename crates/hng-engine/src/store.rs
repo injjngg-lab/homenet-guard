@@ -125,47 +125,95 @@ impl Store {
     }
 
     pub fn load(&self) -> State {
-        let Ok(b) = std::fs::read(self.data_path()) else {
-            return State::default();
-        };
-        let Ok(k) = self.key() else {
-            return State::default();
-        };
-        if b.len() < 4 + 12 + 16 || &b[..4] != MAGIC {
-            return State::default();
-        }
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&k[..]));
-        let nonce = Nonce::from_slice(&b[4..16]);
-        match cipher.decrypt(nonce, &b[16..]) {
-            Ok(plain) => {
-                let plain = Zeroizing::new(plain);
-                serde_json::from_slice(&plain).unwrap_or_default()
-            }
-            Err(_) => State::default(),
+        match self.load_encrypted(&self.data_path()) {
+            Some(plain) => serde_json::from_slice(&plain).unwrap_or_default(),
+            None => State::default(),
         }
     }
 
     pub fn save(&self, s: &State) -> anyhow::Result<()> {
+        let plain = Zeroizing::new(serde_json::to_vec(s)?);
+        self.save_encrypted(&self.data_path(), &plain)
+    }
+
+    fn load_encrypted(&self, path: &Path) -> Option<Zeroizing<Vec<u8>>> {
+        let b = std::fs::read(path).ok()?;
+        let k = self.key().ok()?;
+        if b.len() < 4 + 12 + 16 || &b[..4] != MAGIC {
+            return None;
+        }
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&k[..]));
+        let nonce = Nonce::from_slice(&b[4..16]);
+        cipher.decrypt(nonce, &b[16..]).ok().map(Zeroizing::new)
+    }
+
+    fn save_encrypted(&self, path: &Path, plain: &[u8]) -> anyhow::Result<()> {
         let k = self.key()?;
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&k[..]));
         let nonce_b: [u8; 12] = rand::random();
-        let plain = Zeroizing::new(serde_json::to_vec(s)?);
         let ct = cipher
-            .encrypt(Nonce::from_slice(&nonce_b), plain.as_slice())
+            .encrypt(Nonce::from_slice(&nonce_b), plain)
             .map_err(|_| anyhow::anyhow!("加密失败"))?;
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&nonce_b);
         out.extend_from_slice(&ct);
-        let tmp = self.dir.join("state.bin.tmp");
+        let mut tmp_name = path.as_os_str().to_owned();
+        tmp_name.push(".tmp");
+        let tmp = PathBuf::from(tmp_name);
         write_private(&tmp, &out)?;
-        std::fs::rename(tmp, self.data_path())?;
+        std::fs::rename(tmp, path)?;
         Ok(())
+    }
+
+    /// 命名的加密数据块（例如一键修复的备份 `fixbackup-<id>`）。名字只允许小写字母、数字和 `-`。
+    fn blob_path(&self, name: &str) -> anyhow::Result<PathBuf> {
+        if name.is_empty()
+            || name.len() > 80
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            anyhow::bail!("名称不合法");
+        }
+        Ok(self.dir.join(format!("{name}.bin")))
+    }
+
+    /// 加密保存一个命名数据块（与设备清单同一把密钥）。
+    pub fn save_blob(&self, name: &str, plain: &[u8]) -> anyhow::Result<()> {
+        let p = self.blob_path(name)?;
+        self.save_encrypted(&p, plain)
+    }
+
+    /// 读取并解密一个命名数据块；不存在、密钥已删或被篡改时返回 `None`。
+    pub fn load_blob(&self, name: &str) -> Option<Zeroizing<Vec<u8>>> {
+        let p = self.blob_path(name).ok()?;
+        self.load_encrypted(&p)
+    }
+
+    /// 列出某前缀的命名数据块（按名称排序）。
+    pub fn list_blobs(&self, prefix: &str) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&self.dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter_map(|n| n.strip_suffix(".bin").map(|s| s.to_string()))
+                    .filter(|n| n.starts_with(prefix) && self.blob_path(n).is_ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
     }
 
     /// 一键清空：先删密钥（使数据不可解密），再删数据。
     pub fn wipe(&self) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(self.key_path());
         let _ = std::fs::remove_file(self.data_path());
+        for n in self.list_blobs("") {
+            if let Ok(p) = self.blob_path(&n) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
         Ok(())
     }
 }
@@ -255,8 +303,23 @@ mod tests {
             st.load().networks["aa:bb"].gateway_mac.as_deref(),
             Some("aa:bb")
         );
+        st.save_blob("fixbackup-abc", b"secret-config").unwrap();
+        let raw = std::fs::read(dir.join("fixbackup-abc.bin")).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("secret-config"));
+        assert_eq!(
+            &st.load_blob("fixbackup-abc").unwrap()[..],
+            b"secret-config"
+        );
+        assert_eq!(
+            st.list_blobs("fixbackup-"),
+            vec!["fixbackup-abc".to_string()]
+        );
+        assert!(st.save_blob("../evil", b"x").is_err());
+        assert!(st.save_blob("A", b"x").is_err());
         st.wipe().unwrap();
         assert!(st.load().networks.is_empty());
+        assert!(st.load_blob("fixbackup-abc").is_none());
+        assert!(st.list_blobs("").is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

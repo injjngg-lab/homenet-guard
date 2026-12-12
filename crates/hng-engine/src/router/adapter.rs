@@ -4,7 +4,7 @@
 //! （`supports_login() == false`），登录返回“尚未适配”，绝不臆造协议。
 //! `verified_on_real_device()` 为 `false` 时，结论会明确标注“依据公开开源实现编写，尚未在真机上验证”。
 
-use super::model::RouterConfig;
+use super::model::{PortForward, RemoteMgmt, RouterConfig};
 use crate::gateway::Brand;
 use crate::model::Device;
 use std::net::IpAddr;
@@ -20,6 +20,25 @@ pub enum AdapterError {
     Io(String),
     #[error("设备返回了无法解析的数据：{0}")]
     Protocol(String),
+    #[error("该型号暂不支持自动修改这项设置（参考的开源实现中没有对应接口），请按教程手动修改")]
+    WriteUnsupported,
+    #[error("设备拒绝了修改：{0}")]
+    WriteRejected(String),
+}
+
+/// 一键修复用到的路由器写操作。只有在参考的公开开源实现里能找到确切请求格式的操作，
+/// 适配器才会声明支持（`Adapter::supports_write`）；其余一律“不支持”，界面回退到手动教程。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOp {
+    SetUpnp,
+    SetWps,
+    SetWanDns,
+    DeletePortForward,
+    /// 回滚“删除端口转发”时需要把规则加回去。
+    AddPortForward,
+    SetDmz,
+    SetRemoteMgmt,
+    ChangeAdminPassword,
 }
 
 /// 供适配器做品牌/型号匹配的指纹（来自不登录就能拿到的线索）。
@@ -116,4 +135,95 @@ pub trait Adapter {
 
     /// 退出登录（best-effort，失败不影响结论）。
     async fn logout(&self, _addr: IpAddr, _session: &Self::Session) {}
+
+    // ---- 一键修复：可选的写操作（默认全部“不支持”）----
+    //
+    // 只有当参考的开源实现给出了确切的请求格式时才可以覆盖这些方法，并在
+    // `supports_write` 中声明；绝不臆造协议。
+
+    /// 是否支持某个写操作。
+    fn supports_write(&self, _op: WriteOp) -> bool {
+        false
+    }
+
+    /// 修改前读取恢复所需的原始字段（除 `RouterConfig` 之外，按适配器自定义）。
+    async fn snapshot_raw(&self, _addr: IpAddr, _session: &Self::Session) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+
+    async fn set_upnp(
+        &self,
+        _addr: IpAddr,
+        _session: &Self::Session,
+        _enabled: bool,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::WriteUnsupported)
+    }
+
+    async fn set_wps(
+        &self,
+        _addr: IpAddr,
+        _session: &Self::Session,
+        _enabled: bool,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::WriteUnsupported)
+    }
+
+    /// 设置 WAN DNS；`None` 表示改回“自动获取”。
+    async fn set_wan_dns(
+        &self,
+        _addr: IpAddr,
+        _session: &Self::Session,
+        _servers: Option<&[IpAddr]>,
+        _raw: &serde_json::Value,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::WriteUnsupported)
+    }
+
+    async fn delete_port_forward(
+        &self,
+        _addr: IpAddr,
+        _session: &Self::Session,
+        _rule: &PortForward,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::WriteUnsupported)
+    }
+
+    async fn add_port_forward(
+        &self,
+        _addr: IpAddr,
+        _session: &Self::Session,
+        _rule: &PortForward,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::WriteUnsupported)
+    }
+
+    /// 设置 DMZ；`None` 表示关闭。
+    async fn set_dmz(
+        &self,
+        _addr: IpAddr,
+        _session: &Self::Session,
+        _host: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::WriteUnsupported)
+    }
+
+    async fn set_remote_mgmt(
+        &self,
+        _addr: IpAddr,
+        _session: &Self::Session,
+        _rm: &RemoteMgmt,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::WriteUnsupported)
+    }
+
+    async fn change_admin_password(
+        &self,
+        _addr: IpAddr,
+        _session: &Self::Session,
+        _old: &str,
+        _new: &str,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::WriteUnsupported)
+    }
 }

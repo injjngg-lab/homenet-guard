@@ -236,6 +236,137 @@
     return tr;
   }
 
+  /* ---------- 一键修复（只用 textContent） ---------- */
+
+  var FIX_STATUS_LABELS = {
+    applied: '已修复',
+    rolled_back: '已自动还原',
+    failed: '失败',
+    skipped: '未执行'
+  };
+
+  var REQUIRE_LABELS = {
+    admin: '需要本机管理员权限',
+    router_login: '需要路由器管理密码',
+    none: ''
+  };
+
+  var UNVERIFIED_ROUTER_NOTE = '此型号的自动修复尚未在真机验证，可能导致断网；已自动备份，可回滚';
+  var UNVERIFIED_LOCAL_NOTE = '本机 DNS 自动修复尚未在你的系统上实测验证，可能导致断网；已自动备份，修改后会立即自检，失败会自动还原';
+
+  function isRouterFix(a) {
+    return !!(a && a.kind && a.kind.type !== 'local_dns_reset');
+  }
+
+  function unverifiedNote(a) {
+    if (!a || a.verified_on_real_device) return '';
+    return isRouterFix(a) ? UNVERIFIED_ROUTER_NOTE : UNVERIFIED_LOCAL_NOTE;
+  }
+
+  /** 报告中所有“支持一键修复”的修复项（按 id 去重，保持报告顺序）。 */
+  function collectFixActions(findings) {
+    var seen = {};
+    var out = [];
+    (findings || []).forEach(function (f) {
+      var a = f && f.fix_action;
+      if (!a || a.supported === false || !a.id || seen[a.id]) return;
+      seen[a.id] = true;
+      out.push(a);
+    });
+    return out;
+  }
+
+  function pick(actions, ids) {
+    return (actions || []).filter(function (a) { return (ids || []).indexOf(a.id) !== -1; });
+  }
+
+  function needsRouterLogin(actions, ids) {
+    return pick(actions, ids).some(isRouterFix);
+  }
+
+  /** 所选项目需要的“尚未真机验证”提示（去重）。为空表示不需要第二次确认。 */
+  function unverifiedNotes(actions, ids) {
+    var out = [];
+    pick(actions, ids).forEach(function (a) {
+      var n = unverifiedNote(a);
+      if (n && out.indexOf(n) === -1) out.push(n);
+    });
+    return out;
+  }
+
+  /** 结论卡片上的「一键修复」按钮；没有可用修复项时返回 null。 */
+  function fixButton(doc, f) {
+    var a = f && f.fix_action;
+    if (!a || a.supported === false || !a.id) return null;
+    var b = el(doc, 'button', 'primary fix-btn', '一键修复');
+    b.type = 'button';
+    b.setAttribute('data-fix-id', str(a.id));
+    return b;
+  }
+
+  /** 确认对话框中的一项：复选框（逐项确认）+ 会改什么 + 可能的影响 + 条件。 */
+  function fixItem(doc, a, checked) {
+    var box = el(doc, 'div', 'fix-item');
+    var label = el(doc, 'label', 'check');
+    var cb = el(doc, 'input');
+    cb.type = 'checkbox';
+    cb.checked = !!checked;
+    cb.setAttribute('data-fix-id', str(a.id));
+    label.appendChild(cb);
+    label.appendChild(el(doc, 'strong', null, a.title));
+    box.appendChild(label);
+    var changes = a.changes || [];
+    if (changes.length) {
+      box.appendChild(el(doc, 'h4', null, '会改什么'));
+      var ul = el(doc, 'ul', 'fix-changes');
+      changes.forEach(function (c) { ul.appendChild(el(doc, 'li', null, c)); });
+      box.appendChild(ul);
+    }
+    var side = a.side_effects || [];
+    if (side.length) {
+      box.appendChild(el(doc, 'h4', null, '可能的影响'));
+      var ul2 = el(doc, 'ul', 'fix-side');
+      side.forEach(function (c) { ul2.appendChild(el(doc, 'li', null, c)); });
+      box.appendChild(ul2);
+    }
+    var req = REQUIRE_LABELS[a.requires] || '';
+    if (req) box.appendChild(el(doc, 'p', 'hint', '条件：' + req));
+    return box;
+  }
+
+  function fixResultItem(doc, it) {
+    var st = FIX_STATUS_LABELS[it.status] ? it.status : 'failed';
+    var li = el(doc, 'li', 'fix-result fix-' + st);
+    li.appendChild(el(doc, 'span', 'badge fix-badge-' + st, FIX_STATUS_LABELS[st]));
+    li.appendChild(el(doc, 'span', null, ' ' + str(it.title)));
+    if (it.reason) li.appendChild(el(doc, 'div', 'muted small', it.reason));
+    return li;
+  }
+
+  /** 修复前 → 修复后 对照行（按规则编号配对）。 */
+  function beforeAfterRows(doc, result) {
+    var rows = [];
+    var after = (result && result.after) || [];
+    ((result && result.before) || []).forEach(function (b) {
+      var a = null;
+      for (var i = 0; i < after.length; i++) {
+        if (after[i].rule_id === b.rule_id) { a = after[i]; break; }
+      }
+      var tr = el(doc, 'tr');
+      cell(doc, tr, b.rule_id, 'mono');
+      var bs = SEVERITY_LABELS[b.severity] ? b.severity : 'gray';
+      cell(doc, tr, SEVERITY_LABELS[bs] + '：' + str(b.title), 'sev-text sev-' + bs);
+      if (a) {
+        var as = SEVERITY_LABELS[a.severity] ? a.severity : 'gray';
+        cell(doc, tr, SEVERITY_LABELS[as] + '：' + str(a.title), 'sev-text sev-' + as);
+      } else {
+        cell(doc, tr, '（未复查）', 'muted');
+      }
+      rows.push(tr);
+    });
+    return rows;
+  }
+
   var api = {
     KIND_LABELS: KIND_LABELS,
     SEVERITY_LABELS: SEVERITY_LABELS,
@@ -255,7 +386,17 @@
     findingCard: findingCard,
     guideBlock: guideBlock,
     deviceRow: deviceRow,
-    netlogRow: netlogRow
+    netlogRow: netlogRow,
+    FIX_STATUS_LABELS: FIX_STATUS_LABELS,
+    isRouterFix: isRouterFix,
+    unverifiedNote: unverifiedNote,
+    collectFixActions: collectFixActions,
+    needsRouterLogin: needsRouterLogin,
+    unverifiedNotes: unverifiedNotes,
+    fixButton: fixButton,
+    fixItem: fixItem,
+    fixResultItem: fixResultItem,
+    beforeAfterRows: beforeAfterRows
   };
 
   if (typeof module !== 'undefined' && module.exports) {

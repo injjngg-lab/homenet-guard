@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-plan-fixes"
+description = "Enables the plan_fixes command without any pre-configured scope."
+commands.allow = ["plan_fixes"]
+
+[[permission]]
+identifier = "deny-plan-fixes"
+description = "Denies the plan_fixes command without any pre-configured scope."
+commands.deny = ["plan_fixes"]

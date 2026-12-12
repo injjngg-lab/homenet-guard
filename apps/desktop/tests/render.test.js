@@ -85,4 +85,53 @@ assert.ok(row.textContent.includes('可能是摄像头'));
 const nl = H.netlogRow(doc, report.netlog[0]);
 assert.ok(nl.textContent.includes('223.5.5.5:443'));
 
+// 一键修复：按钮、确认项、结果、前后对比只用 textContent；恶意内容只能以文本出现
+FakeEl.prototype.setAttribute = function (k, v) { this.attrs = this.attrs || {}; this.attrs[k] = String(v); };
+FakeEl.prototype.getAttribute = function (k) { return (this.attrs || {})[k]; };
+const evil = '<img src=x onerror=alert(1)>';
+const localFix = {
+  id: 'local-dns-auto', kind: { type: 'local_dns_reset', target: 'automatic' }, title: '把本机 DNS 改回“自动获取”' + evil,
+  changes: ['本机 DNS：192.168.1.53 → 自动获取' + evil], side_effects: ['修改时网络可能中断几秒钟。'],
+  requires: 'admin', verified_on_real_device: false, supported: true, rule_ids: ['DNS-001']
+};
+const routerFix = Object.assign({}, localFix, { id: 'router-upnp-off', kind: { type: 'router_disable_upnp' }, title: '关闭 UPnP', requires: 'router_login', side_effects: ['关闭 UPnP 后，部分游戏机联机可能受影响'] });
+const unsupported = Object.assign({}, routerFix, { id: 'router-wps-off', supported: false });
+const fFix = Object.assign({}, report.findings[0], { fix_action: localFix });
+assert.strictEqual(H.fixButton(doc, report.findings[0]), null, '没有修复项不显示按钮');
+assert.strictEqual(H.fixButton(doc, Object.assign({}, report.findings[0], { fix_action: unsupported })), null, '不支持的修复项不显示按钮');
+const btn = H.fixButton(doc, fFix);
+assert.strictEqual(btn.tag, 'button');
+assert.strictEqual(btn.textContent, '一键修复');
+assert.strictEqual(btn.getAttribute('data-fix-id'), 'local-dns-auto');
+const acts = H.collectFixActions([fFix, fFix, Object.assign({}, report.findings[1], { fix_action: routerFix }), Object.assign({}, report.findings[2], { fix_action: unsupported })]);
+assert.deepStrictEqual(acts.map((a) => a.id), ['local-dns-auto', 'router-upnp-off']);
+assert.strictEqual(H.needsRouterLogin(acts, ['local-dns-auto']), false);
+assert.strictEqual(H.needsRouterLogin(acts, ['local-dns-auto', 'router-upnp-off']), true);
+assert.deepStrictEqual(H.unverifiedNotes(acts, []), []);
+assert.ok(H.unverifiedNotes(acts, ['router-upnp-off'])[0].includes('此型号的自动修复尚未在真机验证'));
+assert.strictEqual(H.unverifiedNotes(acts, ['local-dns-auto', 'router-upnp-off']).length, 2);
+const item = H.fixItem(doc, localFix, true);
+const fixTags = new Set(['div', 'label', 'input', 'strong', 'h4', 'ul', 'li', 'p']);
+for (const n of item.all()) assert.ok(fixTags.has(n.tag), 'unexpected element ' + n.tag);
+assert.ok(item.textContent.includes(evil));
+assert.ok(item.textContent.includes('会改什么') && item.textContent.includes('可能的影响'));
+assert.ok(item.textContent.includes('需要本机管理员权限'));
+const cb = item.all().find((n) => n.tag === 'input');
+assert.strictEqual(cb.checked, true);
+assert.strictEqual(cb.getAttribute('data-fix-id'), 'local-dns-auto');
+const res = {
+  items: [{ id: 'local-dns-auto', title: 'A' + evil, status: 'applied' }, { id: 'x', title: 'B', status: 'rolled_back', reason: '修改后网络自检失败' + evil }, { id: 'y', title: 'C', status: 'bogus' }],
+  before: [{ rule_id: 'DNS-001', severity: 'yellow', title: '指向局域网' + evil }, { rule_id: 'DNS-002', severity: 'yellow', title: '劫持' }],
+  after: [{ rule_id: 'DNS-001', severity: 'green', title: '本机 DNS 设置' }]
+};
+const lis = res.items.map((it) => H.fixResultItem(doc, it));
+assert.ok(lis[0].textContent.includes('已修复'));
+assert.ok(lis[1].textContent.includes('已自动还原') && lis[1].textContent.includes(evil));
+assert.ok(lis[2].textContent.includes('失败'), '未知状态按失败显示');
+const rows = H.beforeAfterRows(doc, res);
+assert.strictEqual(rows.length, 2);
+assert.ok(rows[0].textContent.includes('重要：指向局域网' + evil) && rows[0].textContent.includes('正常：本机 DNS 设置'));
+assert.ok(rows[1].textContent.includes('（未复查）'));
+for (const n of rows.concat(lis)) for (const m of n.all()) assert.ok(['tr', 'td', 'li', 'span', 'div'].includes(m.tag), 'unexpected element ' + m.tag);
+
 console.log('render.test.js: all assertions passed');

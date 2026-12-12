@@ -13,6 +13,13 @@
 //! 指纹仍可识别，加密登录机型会返回 BadCredentials 并在结论中说明。
 //!
 //! 未在真机上验证（verified_on_real_device = false）。只读。
+//!
+//! 一键修复（写操作）：参考实现 xdr.py / r.py（v5.45.0）中经典 stok 协议的写操作只有
+//! `set_wifi`（`wireless.wlan_host_2g/5g.enable`、`guest_network.guest_2g.enable`）、
+//! `system.reboot`、`network.change_wan_status`（PPPoE 拨号）。UPnP、WPS、WAN DNS、
+//! DMZ、远程管理、管理密码没有写接口；端口转发的增删只存在于 c6u.py
+//! （`admin/nat?form=vs`，RSA+AES 加密协议，本适配器未实现该登录），不能套用到经典 stok
+//! 协议上。因此本适配器不覆盖任何 `Adapter` 写方法，界面回退到手动教程。
 
 use super::adapter::{Adapter, AdapterError, Fingerprint, Session};
 use super::crypto::tplink_encode_password;

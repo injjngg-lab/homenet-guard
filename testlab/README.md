@@ -131,3 +131,26 @@ sudo testlab/run_router.sh xiaomi
 - IPv6 暴露（公网 IPv6 前缀、IPv6 防火墙）：命名空间里没有公网 IPv6，`IPV6-001` 只能是“本机未使用公网 IPv6”。
 - 无线中继器造成的 `ARP-001` 误报（见上）、间歇性 ARP 欺骗（一次体检只看当时的邻居表）。
 - 路由器/光猫登录检测（`GW-LOGIN`）与固件漏洞库（`GW-CVE`）：不在本实验室范围内。
+
+## 一键修复实验室（`run_fix.sh`）
+
+```bash
+sudo testlab/run_fix.sh            # = all：local trusted failure refuse router
+sudo testlab/run_fix.sh failure    # 单独跑故障注入
+```
+
+192.168.61.0/24：`hngf-gw`（.1，小米登录协议 mock + 正常 DNS，lo 上挂 223.5.5.5/119.29.29.29 充当“可信公共 DNS”）、
+`hngf-dns`（.53，冒充 DNS：任何名字都解析到自己）、`hngf-pc`（.10，DNS 指向 .53 → DNS-001/DNS-002 黄）。
+本机 DNS 的修改通过 `sim/fakebin/resolvectl`（PATH 优先）完成——它只改写测试命名空间自己的
+`/etc/resolv.conf`，并拒绝在其他命名空间运行；`sim/fakebin/nmcli` 模拟“没有 NetworkManager”，
+防止命名空间里的 hng 通过 D-Bus 碰到宿主机的 NetworkManager。hng 本身走真实的 Linux/resolvectl 代码路径。
+
+| 场景 | 断言 |
+|---|---|
+| local | 改回自动获取：resolv.conf 变为 .1；结果 applied；复查 DNS-001/DNS-002 由黄变绿；`--rollback` 恢复为 .53；备份文件加密 |
+| trusted | 改为 223.5.5.5/119.29.29.29：配置改变、DNS-002 变绿；回滚恢复 |
+| failure | 故障注入：网关 DNS 重启为“不服务可信 DNS”→ 修改后自检失败 → 该项 rolled_back、stopped、配置自动还原，命令序列为“修改 → 还原” |
+| refuse | 不确认该项 / 不确认“尚未真机验证” / 计划外的项 → 拒绝，未调用任何修改命令 |
+| router | `router-dns` 在 `--list` 中标为不支持（参考实现没有写接口）、执行被拒绝、mock 审计日志中没有任何写请求 |
+
+Windows/macOS 的本机 DNS 修改无法在这里实测：`remedy/local.rs` 的单元测试覆盖了命令构造与输出解析。

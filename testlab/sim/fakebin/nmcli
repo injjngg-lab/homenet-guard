@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# 一键修复实验室：假的 nmcli —— 模拟“没有运行 NetworkManager”，让 hng 走 resolvectl 分支。
+# （防止测试命名空间里的 hng 通过 D-Bus 连到宿主机的 NetworkManager。）
+[ -n "${FAKE_LOG:-}" ] && echo "nmcli $*" >>"$FAKE_LOG"
+echo "Error: NetworkManager is not running." >&2
+exit 8
