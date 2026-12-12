@@ -77,15 +77,19 @@ fn decode_console(b: &[u8]) -> String {
 pub fn clean_text(b: &[u8], max: usize) -> String {
     let s = String::from_utf8_lossy(b);
     let mut out = String::new();
+    // 自己计数：每轮都 out.chars().count() 在大量控制字符的输入上是 O(n·max)。
+    let mut n = 0usize;
     for c in s.chars() {
-        if out.chars().count() >= max {
+        if n >= max {
             out.push('…');
             break;
         }
         if c == '\n' || c == '\r' || c == '\t' {
             out.push(' ');
+            n += 1;
         } else if !c.is_control() {
             out.push(c);
+            n += 1;
         }
     }
     let collapsed: Vec<&str> = out.split_whitespace().collect();
@@ -130,5 +134,37 @@ mod tests {
             "SSH-2.0-dropbear [0m"
         );
         assert_eq!(clean_text("密码abc".as_bytes(), 2), "密码…");
+    }
+
+    /// 旧实现（每轮重新数字符），用作对照。
+    fn clean_text_reference(b: &[u8], max: usize) -> String {
+        let s = String::from_utf8_lossy(b);
+        let mut out = String::new();
+        for c in s.chars() {
+            if out.chars().count() >= max {
+                out.push('…');
+                break;
+            }
+            if c == '\n' || c == '\r' || c == '\t' {
+                out.push(' ');
+            } else if !c.is_control() {
+                out.push(c);
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn clean_text_same_as_reference(
+            b in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..300),
+            max in 0usize..40,
+        ) {
+            let got = clean_text(&b, max);
+            proptest::prop_assert_eq!(&got, &clean_text_reference(&b, max));
+            // 输出永远不含控制字符，长度有上限。
+            proptest::prop_assert!(!got.chars().any(|c| c.is_control()));
+            proptest::prop_assert!(got.chars().count() <= max + 1);
+        }
     }
 }
