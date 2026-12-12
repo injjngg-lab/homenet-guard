@@ -63,6 +63,19 @@
           <input type="password" id="opt-wifi" autocomplete="off" spellcheck="false" placeholder="用于评估密码强度">
           <p class="hint">只在本机内存中评估、不保存</p>
         </div>
+        <div class="pw-row">
+          <label for="opt-router-user">路由器管理用户名（可选）</label>
+          <input type="text" id="opt-router-user" autocomplete="off" spellcheck="false" placeholder="默认 admin">
+        </div>
+        <div class="pw-row">
+          <label for="opt-router-pw">路由器管理密码（可选）</label>
+          <input type="password" id="opt-router-pw" autocomplete="off" spellcheck="false" placeholder="用于登录检测路由器/光猫内部配置">
+          <p class="hint">只在本机内存中使用、不保存、不上传、不记录</p>
+        </div>
+        <label class="check">
+          <input type="checkbox" id="opt-router-default">
+          <span>尝试出厂默认密码（只尝试少量公开默认密码，会在路由器日志中留下登录记录）</span>
+        </label>
         <p id="start-error" class="error" role="alert" hidden></p>
         <button type="submit" id="btn-start" class="primary big" disabled>一键体检</button>
       </form>

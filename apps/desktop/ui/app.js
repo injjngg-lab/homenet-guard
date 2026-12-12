@@ -54,18 +54,28 @@
     if (!confirmBox.checked || scanning) return;
     var pwInput = $('opt-wifi');
     var pw = pwInput.value;
+    var routerUserInput = $('opt-router-user');
+    var routerPwInput = $('opt-router-pw');
+    var routerUser = routerUserInput.value;
+    var routerPw = routerPwInput.value;
     // 立即清空输入框，避免密码留在页面上。
     pwInput.value = '';
+    routerPwInput.value = '';
     var deep = $('opt-deep').checked;
     var args = {
       deep: deep,
       allowInternet: !$('opt-offline').checked,
       confirmed: true,
-      wifiPassword: pw ? pw : null
+      wifiPassword: pw ? pw : null,
+      routerUser: routerUser ? routerUser : null,
+      routerPassword: routerPw ? routerPw : null,
+      tryDefaultRouterPassword: $('opt-router-default').checked
     };
     pw = null;
+    routerPw = null;
     startScan(args);
     args.wifiPassword = null;
+    args.routerPassword = null;
   });
 
   function startScan(args) {

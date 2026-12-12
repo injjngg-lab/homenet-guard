@@ -35,6 +35,15 @@ enum Cmd {
         /// 交互式输入 WiFi 密码以评估强度（只在内存中评估，不保存）
         #[arg(long)]
         wifi_password: bool,
+        /// 路由器/光猫管理用户名（配合 --router-password-prompt 做登录检测）
+        #[arg(long)]
+        router_user: Option<String>,
+        /// 交互式输入路由器/光猫管理密码（只在内存中使用，不保存、不记录）
+        #[arg(long)]
+        router_password_prompt: bool,
+        /// 尝试少量“公开出厂默认口令”登录（会在路由器日志留下登录记录；默认关闭）
+        #[arg(long)]
+        try_default_router_password: bool,
         /// 导出 HTML 报告
         #[arg(long)]
         html: Option<PathBuf>,
@@ -71,6 +80,9 @@ async fn main() -> anyhow::Result<()> {
             deep,
             no_internet,
             wifi_password,
+            router_user,
+            router_password_prompt,
+            try_default_router_password,
             html,
             json,
             data_dir,
@@ -97,11 +109,24 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 None
             };
+            let router_credentials = if router_password_prompt {
+                let p = rpassword::prompt_password("路由器/光猫管理密码（输入时不显示）：")?;
+                Some(hng_engine::context::RouterCredentials {
+                    username: router_user.unwrap_or_else(|| "admin".into()),
+                    password: zeroize::Zeroizing::new(p),
+                })
+            } else if router_user.is_some() {
+                anyhow::bail!("提供了 --router-user 时请同时加 --router-password-prompt 输入密码");
+            } else {
+                None
+            };
             let opts = Options {
                 deep,
                 allow_internet: !no_internet,
                 confirmed_own_network: true,
                 wifi_password: pw,
+                router_credentials,
+                try_default_router_password,
                 ..Default::default()
             };
             let quiet = json_stdout;

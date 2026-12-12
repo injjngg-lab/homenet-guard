@@ -216,16 +216,26 @@ pub fn evaluate(
         .evidences(ev),
     );
 
-    // 2. 需要登录才能检测的项目：如实标灰
-    let supported = brands.iter().any(|b| *b != Brand::Other);
+    // 2. 需要登录才能检测的项目：如实标灰（未提供凭据时的默认结论；
+    //    若运行了登录检测，scan.rs 会用 router::audit 的结果替换本条 GW-LOGIN）。
+    //    这里按识别到的品牌给出“哪个适配器适用、你能做什么”的具体提示。
+    let hint = brands
+        .iter()
+        .filter(|b| **b != Brand::Other)
+        .find_map(|b| crate::router::adapter_hint(*b));
+    let risk = match hint {
+        Some((name, true)) => format!(
+            "你的设备可用“{name}”适配器做登录检测：在选项里填写路由器管理用户名/密码（或勾选“尝试出厂默认口令”）即可读取这些项目。在此之前请按“怎么修”自查。"
+        ),
+        Some((name, false)) => format!(
+            "已识别到你的设备（适配器“{name}”），但该型号的登录读取尚未适配，只能识别品牌型号。请按“怎么修”自查。"
+        ),
+        None => "登录检测首批适配华为/中兴/烽火光猫、TP-Link/小米路由器；未识别到这些品牌。请按“怎么修”自查。".to_string(),
+    };
     out.push(
         Finding::new("GW-LOGIN", Module::Gateway, Severity::Gray, "路由器/光猫内部配置未检测")
             .what("默认管理密码、上游 DNS、端口转发与 DMZ、远程管理开关、光猫超级管理员账号、TR-069 远程管理地址，这些需要登录设备读取。")
-            .risk(if supported {
-                "你的设备属于首批适配品牌，登录检测功能正在开发中，完成后可检测这些项目。在此之前请按“怎么修”自查。"
-            } else {
-                "登录检测功能正在开发中（首批适配华为/中兴/烽火光猫、TP-Link/小米路由器）。在此之前请按“怎么修”自查。"
-            })
+            .risk(risk)
             .fix("手动登录路由器管理页面确认：1. 管理密码不是默认的 admin 或贴纸上的初始密码；2. 没有你不认识的端口转发或 DMZ；3. “远程管理/外网访问”已关闭；4. DNS 为自动获取或你信任的地址。"),
     );
     // GW-CVE：离线固件已知漏洞库（见 fwvuln.rs）。不登录时固件版本未知，结论最多为“可能受影响”；

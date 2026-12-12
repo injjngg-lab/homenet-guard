@@ -133,6 +133,26 @@ pub async fn run(
     ctx.net.cgnat = cgnat;
     findings.extend(gw_f);
 
+    // 2b. 登录检测（仅在用户提供凭据或勾选默认口令尝试时运行）。
+    if ctx.opts.router_credentials.is_some() || ctx.opts.try_default_router_password {
+        ctx.progress("登录检测路由器/光猫", 90);
+        let gw_dev = devices.iter().find(|d| d.is_gateway);
+        let wan_public = cgnat.map(|c| !c);
+        let router_f = crate::router::audit(
+            &ctx,
+            gw_dev,
+            upstream.as_ref(),
+            igd.model.as_deref(),
+            wan_public,
+        )
+        .await;
+        if !router_f.is_empty() {
+            // 用登录检测的结果替换占位的 GW-LOGIN。
+            findings.retain(|f| f.rule_id != "GW-LOGIN");
+            findings.extend(router_f);
+        }
+    }
+
     // 5. 历史对比（陌生设备、网关 MAC 变化）
     let store = Store::open(store_dir.unwrap_or_else(Store::default_dir)).ok();
     let mut state = store.as_ref().map(|s| s.load()).unwrap_or_default();
