@@ -94,13 +94,22 @@ pub async fn doh_query(
             max_bytes: 16 * 1024,
         };
         let start = std::time::Instant::now();
-        if let Ok(r) = http::send(req).await {
-            ctx.log_net(
-                format!("{} ({})", s.host, s.ip),
-                format!("加密 DNS 查询 {name}（用于比对是否被劫持）"),
-                len + r.bytes_sent,
-                r.bytes_received,
-            );
+        let res = http::send(req).await;
+        // 无论成功与否都已向外发起了连接，都要记入联网记录。
+        let (sent, recv) = res
+            .as_ref()
+            .map(|r| (r.bytes_sent, r.bytes_received))
+            .unwrap_or((0, 0));
+        ctx.log_net(
+            format!("{} ({})", s.host, s.ip),
+            format!(
+                "加密 DNS 查询 {name}（用于比对是否被劫持）{}",
+                if res.is_ok() { "" } else { "（未成功）" }
+            ),
+            if res.is_ok() { len.max(sent) } else { 0 },
+            recv,
+        );
+        if let Ok(r) = res {
             if r.status == 200 {
                 if let Ok((rid, a)) = parse_answer(&r.body, addr, start.elapsed().as_millis()) {
                     if rid == id {
@@ -324,9 +333,10 @@ async fn compare_domains(ctx: &Context, servers: &[IpAddr]) -> Vec<Finding> {
         // 不一致（或 DoH 不可用）：用 TLS 证书验证系统给出的地址
         let ip = *sys_set.iter().next().unwrap();
         let addr = SocketAddr::new(ip, 443);
-        match http::tls_handshake_chain(addr, d, Duration::from_secs(5)).await {
+        let hs = http::tls_handshake_chain(addr, d, Duration::from_secs(5)).await;
+        ctx.log_net(format!("{d} ({ip})"), "TLS 握手验证 DNS 结果的真实性", 0, 0);
+        match hs {
             Ok(chain) => {
-                ctx.log_net(format!("{d} ({ip})"), "TLS 握手验证 DNS 结果的真实性", 0, 0);
                 match verify_chain(&wp, &chain, d) {
                     Verdict::Ok => ok_lines.push(format!("{d}：系统 DNS 给出 {ip}，与加密 DNS 不同，但该地址持有 {d} 的有效证书（CDN 节点差异，正常）")),
                     Verdict::Fail(e) => bad.push(format!("{d}：系统 DNS 给出 {ip}，该服务器无法证明自己是 {d}（{e}）；加密 DNS 结果 {:?}", doh_set)),

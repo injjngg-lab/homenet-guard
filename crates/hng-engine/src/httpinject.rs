@@ -138,7 +138,16 @@ pub async fn run(ctx: &Context) -> Vec<Finding> {
                     Outcome::Unreachable(e) => unreachable.push(e),
                 }
             }
-            Err(e) => unreachable.push(format!("{}：{e}", p.host)),
+            Err(e) => {
+                // 连接失败也已经向外发起了连接，同样要记入联网记录。
+                ctx.log_net(
+                    format!("{} ({})", p.host, addr.ip()),
+                    "HTTP 注入检测：读取内容固定的联网检测页面（未成功）",
+                    0,
+                    0,
+                );
+                unreachable.push(format!("{}：{e}", p.host))
+            }
         }
     }
     let mut out = vec![];
