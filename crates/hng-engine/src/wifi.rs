@@ -564,7 +564,10 @@ mod win {
 
 pub async fn run(ctx: &Context) -> (Option<WifiStatus>, Vec<Finding>) {
     match read_status().await {
-        Ok(s) => {
+        Ok(mut s) => {
+            // SSID 是任何人都能随意设置的（可以含终端控制字符、HTML、shell 元字符）：
+            // 进入报告前统一清洗；它只作为文字显示，从不作为命令参数。
+            s.ssid = crate::util::clean_text(s.ssid.as_bytes(), 64);
             let f = evaluate(&s);
             (Some(s), f)
         }
