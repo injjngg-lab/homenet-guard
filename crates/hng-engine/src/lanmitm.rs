@@ -174,6 +174,21 @@ pub fn parse_offer(b: &[u8], xid: u32, from: Ipv4Addr) -> Option<Offer> {
     }
 }
 
+/// 最多记录的 OFFER 数。xid 是随机的，但同一广播域里的恶意设备能看到 DISCOVER，
+/// 可以在 4 秒窗口里用不同的 server_id 狂发 OFFER：不设上限会无限增长（去重是 O(n²)），
+/// 每条还会变成报告里的一行证据。2 个以上就已经是红色结论，32 条足够说明情况。
+pub(crate) const MAX_OFFERS: usize = 32;
+
+pub(crate) fn push_offer(offers: &mut Vec<Offer>, o: Offer) {
+    if offers.len() < MAX_OFFERS
+        && !offers
+            .iter()
+            .any(|x| x.server_id == o.server_id && x.from == o.from)
+    {
+        offers.push(o);
+    }
+}
+
 /// 发送一次 DHCPDISCOVER，收集所有 OFFER。需要绑定 UDP 68 端口（通常需要管理员权限）。
 pub async fn probe_dhcp() -> Result<Vec<Offer>, String> {
     let sock =
@@ -204,12 +219,7 @@ pub async fn probe_dhcp() -> Result<Vec<Offer>, String> {
         };
         let IpAddr::V4(f) = from.ip() else { continue };
         if let Some(o) = parse_offer(&buf[..n], xid, f) {
-            if !offers
-                .iter()
-                .any(|x| x.server_id == o.server_id && x.from == o.from)
-            {
-                offers.push(o);
-            }
+            push_offer(&mut offers, o);
         }
     }
     Ok(offers)
@@ -313,6 +323,24 @@ mod tests {
         assert_eq!(p.dns.len(), 2);
         assert!(parse_offer(&o, xid + 1, "192.168.1.1".parse().unwrap()).is_none());
     }
+    #[test]
+    fn offer_flood_is_capped() {
+        let mut offers = vec![];
+        for i in 0..10_000u32 {
+            push_offer(
+                &mut offers,
+                Offer {
+                    from: "192.168.1.66".parse().unwrap(),
+                    server_id: Some(Ipv4Addr::from(i)),
+                    offered: Ipv4Addr::UNSPECIFIED,
+                    router: vec![],
+                    dns: vec![],
+                },
+            );
+        }
+        assert_eq!(offers.len(), MAX_OFFERS);
+    }
+
     #[test]
     fn malformed_offers_rejected() {
         let xid = 7;
