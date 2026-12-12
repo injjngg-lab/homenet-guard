@@ -293,8 +293,16 @@ pub async fn ssdp(ctx: &Context) -> BTreeMap<Ipv4Addr, SsdpInfo> {
     }
     // 读取描述文件（只读，限制大小；只访问本网段内、端口与 SSDP 回应一致的地址）。
     for (ip, info) in out.iter_mut() {
-        let locs = info.locations.clone();
-        for loc in locs.iter().take(3) {
+        // 只尝试指向回应者自己的 LOCATION：恶意/异常设备可能先发一串指向外网、file:// 的地址，
+        // 如果先截取前 3 个再过滤，真正的描述文件地址就会被挤掉。
+        let locs: Vec<String> = info
+            .locations
+            .iter()
+            .filter(|l| parse_location(*ip, l).is_some())
+            .take(3)
+            .cloned()
+            .collect();
+        for loc in &locs {
             if let Some(d) = fetch_description(ctx, *ip, loc).await {
                 info.friendly_name = info.friendly_name.take().or(d.friendly_name);
                 info.manufacturer = info.manufacturer.take().or(d.manufacturer);

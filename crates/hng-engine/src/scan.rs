@@ -147,7 +147,13 @@ pub async fn run(
                 .and_then(|d| d.mac.clone())
         })
         .unwrap_or_else(|| "unknown".into());
-    let ns = state.networks.entry(net_key).or_default();
+    let seen: Vec<String> = devices
+        .iter()
+        .filter(|d| !d.is_self)
+        .filter_map(|d| d.mac.clone())
+        .collect();
+    let subnet = ctx.net.v4.map(|n| n.trunc().to_string());
+    let ns = state.network_for(&net_key, subnet.as_deref(), &seen);
     let first_scan = ns.scans == 0;
     findings.extend(lanmitm::check_arp(
         &ctx,

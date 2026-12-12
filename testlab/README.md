@@ -9,6 +9,14 @@ sudo testlab/run.sh dirty
 sudo testlab/run.sh clean
 ```
 
+扩展场景（ARP 欺骗、双层 NAT、运营商级 NAT、危险服务、恶意设备、安全边界）在 `run_more.sh` 里，
+复用 `run.sh` 的工具函数（`run.sh` 被 `source` 时只定义函数、不执行）：
+
+```bash
+sudo testlab/run_more.sh            # = all：arpspoof arpchange doublenat cgnat services hostile scope
+sudo testlab/run_more.sh hostile    # 单独跑一个场景
+```
+
 - 需要 root（创建命名空间、绑定 UDP 68 做 DHCP 探测、iptables）。依赖：iproute2、iptables、python3（仅标准库）；
   有 `dnsmasq` 时路由器的 DHCP 用真实 dnsmasq，没有时退回 Python 模拟（也可 `GW_DHCP=python` 强制）。
 - `hng` 默认取 `target/debug/hng`，不存在时自动 `cargo build`；可用 `HNG=/path/to/hng` 指定。
@@ -68,9 +76,35 @@ clean 场景第一次体检后（报告应提示“第一次在这个网络体�
 加入一台新设备 .77（乐鑫 OUI，开 80 端口），用**同一个 `--data-dir`** 再体检一次：
 预期 `DEV-NEW` 黄，证据只列出 .77，其他设备不能被标记为新设备，仍然没有红色。
 
+## 扩展场景（run_more.sh）
+
+模拟设备在 `sim/more_services.py`（复用 `sim/services.py` 的基础实现），断言在 `assert_more.py`。
+新增主机：.66 攻击者（Realtek OUI）、.50 家用服务器（Synology OUI）、.41 可疑 IoT（乐鑫 OUI）、
+.60 未知设备（不在 OUI 表中的 A0:B1:C2）、.99 恶意设备（腾达 OUI）、上游光猫 192.168.1.1（华为 OUI）。
+
+| 场景 | 怎么模拟 | 预期结论 |
+|---|---|---|
+| `arpspoof` ARP 欺骗 | .66 用 AF_PACKET 原始套接字每 0.3 秒向电脑单播“192.168.50.1 is-at 攻击者 MAC”，并抢答电脑对网关的 ARP 询问；攻击者开转发（关 ICMP 重定向），电脑照常上网 | `ARP-001` 黄：.1 和 .66 同一个 MAC，证据“网关 192.168.50.1 的 MAC：00:e0:4c:66:00:66”；报告的网关 MAC 就是攻击者的；网关的 telnet 仍能经攻击者扫到（`EXP-TELNET` 黄） |
+| `arpchange` 网关 MAC 变化 | 同一个 `--data-dir` 体检两次；两次之间把路由器 eth0 的 MAC 从 TP-Link 换成华为 OUI，清空电脑邻居表 | 第一次 `ARP-001` 绿；第二次 `ARP-002` 黄（新旧 MAC 都在说明和证据里），设备清单沿用上次（不是“第一次体检”），`DEV-NEW` 只列出换了 MAC 的网关 |
+| `doublenat` 双层 NAT + 上游光猫 | 路由器 WAN 口 192.168.1.2 用 veth 直连光猫命名空间 192.168.1.1（另一个网段），iptables `MASQUERADE`；光猫 HTTP 标题 `HUAWEI EchoLife HG8546M`、telnet `HG8546M login:`、7547 返回 401 Digest；路由器 UPnP 报告外网地址 192.168.1.2 | 设备 192.168.1.1：`sources=["upstream"]`、`kind=ont`、置信度 85；`EXP-TELNET` 黄 @192.168.1.1；`GW-ID` 证据“上游设备 192.168.1.1……品牌：华为”“上游设备 192.168.1.1 开放了 TR-069 端口 7547”；`NAT-001` 绿“没有独立的公网 IPv4 地址（双层 NAT）” |
+| `cgnat` 运营商级 NAT + NAT-PMP | UPnP `GetExternalIPAddress` 返回 100.72.3.4，映射表同 dirty（8554→摄像头 554、51413/UDP→IoT）；路由器 UDP 5351 回答 NAT-PMP 外网地址请求 | `NAT-001` 绿“……（运营商级 NAT）”，`network.cgnat=true`；`UPNP-001` **黄**（不是红），标题不说“在公网上”，证据含映射与“NAT-PMP 已开启，外网地址 100.72.3.4” |
+| `services` 危险服务 | .50：FTP `220 (vsFTPd 3.0.3)`、Docker API 2375（`GET /version` 返回含 `ApiVersion` 的 JSON）、memcached 11211（`version`→`VERSION 1.6.21`）；.41：4444 静默监听、37215；.60：VNC `RFB 003.008` | `EXP-FTP` 黄、`EXP-DOCKER` 红、`EXP-UNAUTH`（memcached）黄 @.50；`EXP-KNOWN`（37215，CVE-2017-17215）黄、`EXP-SUSP`（4444）黄 @.41；`EXP-VNC` 黄 @.60（识别为 unknown） |
+| `hostile` 恶意设备 | .99：80 端口无 Content-Length 的 200MB 网页（标题和 Server 头是 `<script>alert(1)</script>`）；8080 chunk 长度 `ffffffffffffffff`；8081 永不结束的响应头；8088 标题前有 `İ`/`Ⱥ`（小写后字节变长）；23 端口无尽 telnet 流（IAC 轰炸 + 随机字节 + 未结束的子协商）；4444 二进制垃圾；SSDP 应答里 LOCATION 依次是 `http://8.8.8.8/x.xml`、`file:///etc/passwd`、网关地址、域名、`gopher://`，最后才是自己的 49152 端口（描述文件 300KB，friendlyName 是转义的脚本，controlURL 指向 8.8.8.8 和 file://）；畸形 mDNS（随机字节、声称 65535 条应答、自指压缩指针、越界标签/rdlength/TXT）；畸形 NetBIOS；畸形 DHCP OFFER（选项截断/越界）。路由器不开 UPnP，保证恶意 IGD 一定被尝试 | 体检正常完成且 ≤90 秒；电脑命名空间 iptables 计数“发往 8.8.8.8”为 0、“发往非 192.168/16 的 TCP SYN”为 0，tcpdump 也没有抓到 8.8.8.8 的报文；报告里没有网段外设备；`UPNP-001` 绿（伪造 IGD 被拒）、`DHCP-001` 绿（畸形 OFFER 不算服务器）；中文标题正确取出；JSON 里确实有原始脚本，而 HTML 报告里只有 `&lt;script&gt;alert(1)&lt;/script&gt;`、没有任何未转义的 `<script` |
+| `scope` 安全边界 | 两个独立命名空间：1.2.3.10/24（公网网段）和 10.20.0.10/16（过大的私有网段），各有默认路由 | `hng` 非 0 退出，中文错误“网段 1.2.3.10/24 不是私有地址段，已拒绝扫描”/“网段 10.20.0.10/16 过大（超过 /22），不像家庭网络，已拒绝扫描”；该命名空间 iptables 计数 TCP SYN = 0、UDP = 0；没有生成报告 |
+
+### 已知的误报：无线中继器 / 代理 ARP
+
+`ARP-001` 的判据是“有别的 IP 和网关是同一个 MAC”。如果电脑连在一个工作在 MAC-NAT/代理 ARP 模式的
+无线中继器（扩展器）上，中继器会用自己的 MAC 代答所有地址（包括网关），电脑看到的网关和其他设备都是
+同一个 MAC，也会触发 `ARP-001` 黄。引擎在“风险”里已提示这种情况；实验室没有模拟它（结论与 `arpspoof`
+场景完全相同，区分二者需要用户确认是否使用了中继器）。
+
 ## 文件
 
 - `run.sh`：搭建网络、启动模拟服务、运行 hng、断言、清理。
+- `run_more.sh`：扩展场景（source `run.sh` 复用其函数和清理逻辑）。
+- `sim/more_services.py`：扩展场景的模拟设备（可配置的路由器 + NAT-PMP、ARP 欺骗者、上游光猫、FTP/Docker/memcached、可疑 IoT、VNC、恶意设备）。
+- `assert_more.py`：扩展场景的断言（复用 `assert_report.py` 的工具函数）。
 - `sim/services.py`：各角色的模拟服务（DNS、DHCP、SSDP/UPnP IGD、HTTP、telnet、RTSP、ADB、mDNS、MQTT、Redis）。
 - `assert_report.py`：读取 JSON 报告，打印结论表并逐项断言（rule_id + 严重程度 + 目标设备、设备数量与类型等）。
 
@@ -78,4 +112,6 @@ clean 场景第一次体检后（报告应提示“第一次在这个网络体�
 
 - WiFi（加密方式、WPS）：命名空间里没有无线网卡，引擎如实标为“未检测”。
 - 需要外网的检测（DNS-004 真实域名比对、TLS 劫持、HTTP 注入）：实验室用 `--no-internet` 运行，只检查它们被标为“未检测”。
-- ARP 欺骗、上游光猫（双层 NAT）、NAT-PMP、IPv6 暴露：本实验室暂未覆盖。
+- IPv6 暴露（公网 IPv6 前缀、IPv6 防火墙）：命名空间里没有公网 IPv6，`IPV6-001` 只能是“本机未使用公网 IPv6”。
+- 无线中继器造成的 `ARP-001` 误报（见上）、间歇性 ARP 欺骗（一次体检只看当时的邻居表）。
+- 路由器/光猫登录检测（`GW-LOGIN`）与固件漏洞库（`GW-CVE`）：不在本实验室范围内。
