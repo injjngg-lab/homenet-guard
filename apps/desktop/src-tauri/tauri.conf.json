@@ -58,8 +58,7 @@
       "nsis": {
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
-        "installMode": "currentUser",
-        "installerHooks": "windows/hooks.nsh"
+        "installMode": "currentUser"
       },
       "wix": {
         "language": ["zh-CN"]
