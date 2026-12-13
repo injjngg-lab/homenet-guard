@@ -267,9 +267,7 @@ jobs:
       - name: Uninstall GUI-test install
         if: ${{ always() && env.HNG_INSTALLED_EXE != '' }}
         shell: pwsh
-        run: |
-          $e = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*HomeNet*'
-          if ($e) { Start-Process $e.UninstallString.Trim('"') -ArgumentList '/S' -Wait }
+        run: ./.github/smoke/win-uninstall-data.ps1 -Installer $env:HNG_NSIS
 
       - name: Gather evidence
         if: ${{ always() }}
